@@ -270,7 +270,9 @@ class SystemController extends BaseController
             && $configService->saveRunningToPersistent();
 
         if (!$persisted) {
-            $this->flash('error', 'Failed to save password');
+            $detail = $configService->getLastError();
+            $message = $detail === '' ? 'Failed to save password' : 'Failed to save password: ' . $detail;
+            $this->flash('error', $message);
         } elseif (!RootPasswordManager::applyHashToShadow($rootHash)) {
             $this->flash('error', 'Password saved, but failed to update the root account immediately');
         } else {

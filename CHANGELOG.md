@@ -4,6 +4,19 @@ All notable changes to Coyote Linux 4 are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+#### Configuration Apply and Firewall ACLs
+- Fixed Web Admin apply confirmation persistence by writing the validated running configuration through the privileged apply helper instead of copying directly to `/mnt/config`
+- Fixed legacy/minimal firewall ACL configs so ACL chains without an explicit `firewall.applied` binding list are wired into the forward path and can permit LAN-to-WAN traffic
+- Preserved explicit empty ACL binding lists as intentionally unbound configuration
+
+#### First-Boot DNS Defaults
+- Added the default `1.1.1.1` nameserver to source defaults and installer-generated configs
+- Applied the first-boot nameserver fallback consistently across boot-time apply, Web Admin subsystem apply, and DHCP resolver protection
+
 ## [4.0.191] - 2026-04-30
 
 ### Changed

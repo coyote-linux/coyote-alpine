@@ -97,6 +97,22 @@ class PrivilegedExecutor
     }
 
     /**
+     * Persist the validated running system configuration to /mnt/config/system.json.
+     *
+     * @param string $sourcePath Source config path, normally /tmp/running-config/system.json
+     * @return array{success: bool, output: string}
+     */
+    public function writeSystemConfig(string $sourcePath): array
+    {
+        $result = $this->execute('write-system-config', [$sourcePath]);
+
+        return [
+            'success' => $result['success'],
+            'output' => $result['output'],
+        ];
+    }
+
+    /**
      * Create a symlink at a protected location.
      *
      * @param string $destination The symlink path (must be in allowlist)

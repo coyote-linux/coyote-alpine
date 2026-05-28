@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck shell=ash
 #
 # coyote-apply-helper - Privileged helper for configuration apply operations
 #
@@ -9,6 +10,7 @@
 #
 # Commands:
 #   write-file <dest> <src>     Copy src to dest (dest must be in allowlist)
+#   write-system-config <src>   Persist /tmp/running-config/system.json to /mnt/config
 #   write-symlink <dest> <target>  Create symlink at dest pointing to target
 #   set-hostname <hostname>     Set the system hostname
 #   ip <args...>                Run ip command
@@ -80,6 +82,7 @@ path_allowed() {
     local allowlist="$2"
 
     for pattern in $allowlist; do
+        # shellcheck disable=SC2254 # Allowlist entries intentionally include shell globs.
         case "$path" in
             $pattern) return 0 ;;
         esac
@@ -113,6 +116,44 @@ cmd_write_file() {
     rm -f "$src"
 
     log_action "write-file: $dest"
+    echo "OK"
+}
+
+# Command: write-system-config <src>
+# Atomically persist the running system config with webadmin-readable ownership.
+cmd_write_system_config() {
+    local src="$1"
+    local dest="/mnt/config/system.json"
+    local tmp_file=""
+
+    [ -z "$src" ] && die "write-system-config: source path required"
+    [ "$src" = "/tmp/running-config/system.json" ] || die "write-system-config: source path not allowed"
+    [ -L "$src" ] && die "write-system-config: source path must not be a symlink"
+    [ -f "$src" ] || die "write-system-config: source file does not exist: $src"
+
+    tmp_file=$(mktemp /mnt/config/.system.json.XXXXXX) || die "write-system-config: failed to create temporary file"
+
+    if ! cp "$src" "$tmp_file"; then
+        rm -f "$tmp_file"
+        die "write-system-config: failed to copy source config"
+    fi
+
+    if ! chown lighttpd:lighttpd "$tmp_file"; then
+        rm -f "$tmp_file"
+        die "write-system-config: failed to set ownership"
+    fi
+
+    if ! chmod 644 "$tmp_file"; then
+        rm -f "$tmp_file"
+        die "write-system-config: failed to set permissions"
+    fi
+
+    if ! mv "$tmp_file" "$dest"; then
+        rm -f "$tmp_file"
+        die "write-system-config: failed to install persistent config"
+    fi
+
+    log_action "write-system-config: $dest"
     echo "OK"
 }
 
@@ -386,6 +427,9 @@ main() {
     case "$cmd" in
         write-file)
             cmd_write_file "$@"
+            ;;
+        write-system-config)
+            cmd_write_system_config "$@"
             ;;
         write-symlink)
             cmd_write_symlink "$@"

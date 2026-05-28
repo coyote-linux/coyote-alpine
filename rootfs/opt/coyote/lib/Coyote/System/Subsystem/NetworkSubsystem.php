@@ -413,12 +413,7 @@ class NetworkSubsystem extends AbstractSubsystem
 
     private function hasStaticDns(array $config): bool
     {
-        $dns = $this->getNestedValue($config, 'system.nameservers');
-        if ($dns === null) {
-            $dns = $this->getNestedValue($config, 'network.dns', []);
-        }
-
-        return !empty($this->flattenStrings($dns));
+        return !empty($this->resolveNameservers($config));
     }
 
     private function flattenStrings($value): array
@@ -437,6 +432,33 @@ class NetworkSubsystem extends AbstractSubsystem
         }
 
         return $result;
+    }
+
+    /**
+     * Resolve static DNS nameservers without losing explicit empty lists.
+     *
+     * @param array $config Full system configuration
+     * @return array Nameserver list
+     */
+    private function resolveNameservers(array $config): array
+    {
+        $system = $config['system'] ?? [];
+        if (is_array($system) && array_key_exists('nameservers', $system)) {
+            return $this->flattenStrings($system['nameservers']);
+        }
+
+        $network = $config['network'] ?? [];
+        if (is_array($network) && array_key_exists('dns', $network)) {
+            $dns = $network['dns'];
+
+            if (is_array($dns) && array_key_exists('nameservers', $dns)) {
+                return $this->flattenStrings($dns['nameservers']);
+            }
+
+            return $this->flattenStrings($dns);
+        }
+
+        return ['1.1.1.1'];
     }
 
     /**

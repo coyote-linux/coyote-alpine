@@ -171,7 +171,7 @@ class ApplyService
             if (!$this->configService->saveRunningToPersistent()) {
                 return [
                     'success' => false,
-                    'message' => 'Failed to save to persistent storage',
+                    'message' => $this->persistentStorageError('Failed to save to persistent storage'),
                     'timeout' => 0,
                     'requiresCountdown' => false,
                 ];
@@ -225,7 +225,7 @@ class ApplyService
         if (!$this->configService->saveRunningToPersistent()) {
             return [
                 'success' => false,
-                'message' => 'Failed to save configuration to persistent storage',
+                'message' => $this->persistentStorageError('Failed to save configuration to persistent storage'),
             ];
         }
 
@@ -358,5 +358,22 @@ class ApplyService
             'hasChanges' => $hasChanges,
             'requiresCountdown' => $requiresCountdown,
         ];
+    }
+
+    /**
+     * Include ConfigService persistence detail when available.
+     *
+     * @param string $prefix Base error message
+     * @return string Error message with optional detail
+     */
+    private function persistentStorageError(string $prefix): string
+    {
+        $detail = $this->configService->getLastError();
+
+        if ($detail === '') {
+            return $prefix;
+        }
+
+        return $prefix . ': ' . $detail;
     }
 }

@@ -24,6 +24,9 @@ class AclBindingService
     /** @var array ACL bindings from config */
     private array $bindings = [];
 
+    /** @var bool Whether the config explicitly contains firewall.applied */
+    private bool $hasExplicitBindings = false;
+
     /** @var array Address lists from config */
     private array $addressLists = [];
 
@@ -48,7 +51,10 @@ class AclBindingService
     public function loadConfig(array $firewallConfig, array $networkConfig = []): self
     {
         $this->acls = $firewallConfig['acls'] ?? [];
-        $this->bindings = $firewallConfig['applied'] ?? [];
+        $this->hasExplicitBindings = array_key_exists('applied', $firewallConfig);
+
+        $bindings = $firewallConfig['applied'] ?? [];
+        $this->bindings = is_array($bindings) ? $bindings : [];
         $this->addressLists = $firewallConfig['address_lists'] ?? [];
 
         if (!empty($networkConfig)) {
@@ -85,10 +91,19 @@ class AclBindingService
             $chains[$chainName] = $this->buildAclChainRules($rules);
         }
 
-        // Process bindings to create routing rules
-        foreach ($this->bindings as $binding) {
-            $bindingRules = $this->processBinding($binding);
-            $userAclRules = array_merge($userAclRules, $bindingRules);
+        if (empty($this->bindings) && !$this->hasExplicitBindings) {
+            // Legacy/minimal configs may define ACLs without the newer applied
+            // binding list. Wire those ACLs into the forward path so generated
+            // ACL chains are reachable after upgrade or first WebAdmin edits.
+            foreach (array_keys($chains) as $chainName) {
+                $userAclRules[] = "jump {$chainName}";
+            }
+        } else {
+            // Process explicit bindings to create routing rules.
+            foreach ($this->bindings as $binding) {
+                $bindingRules = $this->processBinding($binding);
+                $userAclRules = array_merge($userAclRules, $bindingRules);
+            }
         }
 
         // Add coyote-user-acls chain

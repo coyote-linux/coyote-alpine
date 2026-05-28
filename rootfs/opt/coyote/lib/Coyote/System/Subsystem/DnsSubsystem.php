@@ -42,9 +42,7 @@ class DnsSubsystem extends AbstractSubsystem
     {
         $priv = $this->getPrivilegedExecutor();
 
-        // Get nameservers from either location (system.nameservers or network.dns)
-        $dns = $this->getNestedValue($config, 'system.nameservers')
-            ?? $this->getNestedValue($config, 'network.dns', []);
+        $dns = $this->resolveNameservers($config);
         $search = $this->getNestedValue($config, 'network.search', []);
 
         // Normalize dns to flat array
@@ -126,5 +124,35 @@ class DnsSubsystem extends AbstractSubsystem
         }
 
         return $result;
+    }
+
+    /**
+     * Resolve static DNS nameservers.
+     *
+     * Missing nameserver configuration means first-boot defaults should apply.
+     * An explicitly empty nameserver list is preserved as "clear static DNS".
+     *
+     * @param array $config Full system configuration
+     * @return array Nameserver list
+     */
+    private function resolveNameservers(array $config): array
+    {
+        $system = $config['system'] ?? [];
+        if (is_array($system) && array_key_exists('nameservers', $system)) {
+            return $this->flattenArray($system['nameservers']);
+        }
+
+        $network = $config['network'] ?? [];
+        if (is_array($network) && array_key_exists('dns', $network)) {
+            $dns = $network['dns'];
+
+            if (is_array($dns) && array_key_exists('nameservers', $dns)) {
+                return $this->flattenArray($dns['nameservers']);
+            }
+
+            return $this->flattenArray($dns);
+        }
+
+        return ['1.1.1.1'];
     }
 }

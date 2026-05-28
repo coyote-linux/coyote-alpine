@@ -3,6 +3,7 @@
     "system": {
         "hostname": "coyote",
         "domainname": "local",
+        "nameservers": ["1.1.1.1"],
         "timezone": "America/New_York",
         "timeserver": "pool.ntp.org"
     },

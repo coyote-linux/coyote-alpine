@@ -110,11 +110,7 @@ function applyConfig(): bool
 
     // Debug: Show loaded config summary
     $ifaceCount = count($config['network']['interfaces'] ?? []);
-    $rawDnsConfig = $config['system']['nameservers'] ?? ($config['network']['dns'] ?? []);
-    if (!is_array($rawDnsConfig)) {
-        $rawDnsConfig = [$rawDnsConfig];
-    }
-    $dnsCount = count($rawDnsConfig);
+    $dnsCount = count(resolveNameservers($config));
     echo "  Loaded: {$ifaceCount} interface(s), {$dnsCount} DNS server(s)\n";
 
     // Apply hostname
@@ -144,8 +140,8 @@ function applyConfig(): bool
     applyRootPassword($config, $errors);
 
     // Configure DNS (resolv.conf)
-    // Prefer system.nameservers (web admin system page), fall back to network.dns (legacy/TUI)
-    $dns = $config['system']['nameservers'] ?? ($config['network']['dns'] ?? []);
+    // Prefer system.nameservers, support legacy network.dns, and use first-boot defaults.
+    $dns = resolveNameservers($config);
     $search = $config['network']['search'] ?? [];
 
     // Ensure dns is a flat array of strings
@@ -378,6 +374,60 @@ function writeRunningConfig(array $config): void
     @chgrp($runningConfigFile, 'lighttpd');
 
     echo "  Running config updated: {$runningConfigFile}\n";
+}
+
+/**
+ * Resolve static DNS nameservers.
+ *
+ * Missing nameserver configuration means first-boot defaults should apply.
+ * An explicitly empty nameserver list is preserved as "clear static DNS".
+ *
+ * @param array $config Full system configuration
+ * @return array Nameserver list
+ */
+function resolveNameservers(array $config): array
+{
+    $system = $config['system'] ?? [];
+    if (is_array($system) && array_key_exists('nameservers', $system)) {
+        return flattenStrings($system['nameservers']);
+    }
+
+    $network = $config['network'] ?? [];
+    if (is_array($network) && array_key_exists('dns', $network)) {
+        $dns = $network['dns'];
+
+        if (is_array($dns) && array_key_exists('nameservers', $dns)) {
+            return flattenStrings($dns['nameservers']);
+        }
+
+        return flattenStrings($dns);
+    }
+
+    return ['1.1.1.1'];
+}
+
+/**
+ * Flatten a scalar or nested array into non-empty strings.
+ *
+ * @param mixed $value Value to flatten
+ * @return array String list
+ */
+function flattenStrings($value): array
+{
+    if (!is_array($value)) {
+        return (!empty($value) && is_string($value)) ? [$value] : [];
+    }
+
+    $result = [];
+    foreach ($value as $item) {
+        if (is_array($item)) {
+            $result = array_merge($result, flattenStrings($item));
+        } elseif (!empty($item) && is_string($item)) {
+            $result[] = $item;
+        }
+    }
+
+    return $result;
 }
 
 function applyRootPassword(array $config, array &$errors): void
@@ -779,6 +829,7 @@ function getDefaults(): array
     return [
         'system' => [
             'hostname' => 'coyote',
+            'nameservers' => ['1.1.1.1'],
             'timezone' => 'UTC',
         ],
         'network' => [

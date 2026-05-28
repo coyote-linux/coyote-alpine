@@ -207,6 +207,7 @@ class ConfigManager
         return [
             'system' => [
                 'hostname' => 'coyote',
+                'nameservers' => ['1.1.1.1'],
                 'timezone' => 'UTC',
             ],
             'network' => [

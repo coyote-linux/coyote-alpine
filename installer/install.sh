@@ -808,6 +808,9 @@ SYSLINUX_CFG
 
         echo "85"; echo "Creating system configuration..."
         # Build configuration JSON based on network type
+        local dns_servers="\"$NET_DNS1\""
+        [ -n "$NET_DNS2" ] && dns_servers="$dns_servers, \"$NET_DNS2\""
+
         if [ "$NET_TYPE" = "dhcp" ]; then
             # DHCP configuration
             cat > "$target_config/system.json" << EOF
@@ -815,6 +818,7 @@ SYSLINUX_CFG
     "system": {
         "hostname": "$NET_HOSTNAME",
         "domain": "$NET_DOMAIN",
+        "nameservers": [$dns_servers],
         "timezone": "UTC"
     },
     "network": {
@@ -832,15 +836,13 @@ SYSLINUX_CFG
 EOF
         else
             # Static IP configuration
-            local dns_servers="\"$NET_DNS1\""
-            [ -n "$NET_DNS2" ] && dns_servers="$dns_servers, \"$NET_DNS2\""
-
             if [ -n "$NET_GATEWAY" ]; then
                 cat > "$target_config/system.json" << EOF
 {
     "system": {
         "hostname": "$NET_HOSTNAME",
         "domain": "$NET_DOMAIN",
+        "nameservers": [$dns_servers],
         "timezone": "UTC"
     },
     "network": {
@@ -870,6 +872,7 @@ EOF
     "system": {
         "hostname": "$NET_HOSTNAME",
         "domain": "$NET_DOMAIN",
+        "nameservers": [$dns_servers],
         "timezone": "UTC"
     },
     "network": {
