@@ -1,3 +1,5 @@
+
+
 # Coyote Linux 4
 
 Coyote Linux is an immutable, firmware-based edge firewall and networking appliance distribution built on Alpine Linux 3.23.4. It features a read-only squashfs root filesystem, safe configuration rollback, and Ed25519 firmware signature verification.
@@ -59,6 +61,7 @@ coyote-alpine/
 ├── installer/                  # USB installer system
 │   ├── install.sh              # Main installation script
 │   ├── installer-init          # Minimal init (bypasses OpenRC)
+│   ├── tty1-handler.sh         # Console dispatcher
 │   └── tui/                    # Text UI components
 │
 ├── kernel/                     # Custom Linux kernel build inputs
