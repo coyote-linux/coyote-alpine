@@ -70,6 +70,55 @@ commit the WebAdmin draft. `coyote-cli config load` replaces the running
 configuration file from storage or defaults. It does not reconfigure live
 interfaces or restart services. Use the guided Apply workflow for live edits.
 
+## Allow connections to a router service
+
+Use **Firewall → Router Service Access** in WebAdmin, **Firewall Settings →
+Router Service Access** in `coyote-config`, or run `coyote-cli firewall services`.
+Enable the listener separately. Forwarding ACLs control traffic through the
+router. These permissions apply to connections that terminate on the router.
+
+1. Choose the incoming interface and enter a trusted client IP or CIDR.
+   Enter the exact local IP the client will contact, using the same address
+   family. Use a single TCP or UDP port for each permission.
+2. For example, to let one client reach an OpenVPN TCP listener, select
+   `eth2`, source `198.51.100.2`, router IP `198.51.100.1` and TCP port
+   `1194`. Replace these example values with your actual endpoint and client.
+   A `/0` source permits every address in that family on the chosen interface.
+3. Apply the change. Before confirming, open a fresh connection from the
+   permitted client and check that a second client is still blocked. Existing
+   connections can stay open after a rule is removed.
+
+Select an existing entry to edit or delete it. Update permissions when the
+router IP or listener changes. The editor preserves other direct firewall
+rules and their relative order. Review **Firewall Settings → View Rules** at
+the console if an existing rule also covers the service.
+
+Use the dedicated access controls for WebAdmin and SSH. The default HTTPS
+allowlist covers TCP 443 only. An HTTP service such as HAProxy on TCP 80
+needs its own permission. If upgrading from a preview that relied on implicit
+port 80 access for management clients, add an explicit permission for those
+clients. Explicit legacy WebAdmin HTTP settings remain honored.
+
+## Forward DNS queries from trusted networks
+
+Use **DNS Forwarding** in WebAdmin, **Services → DNS Forwarding** in
+`coyote-config`, or run `coyote-cli dns`. Enable forwarding and select the
+interfaces where clients should be able to reach TCP and UDP port 53.
+Choose only trusted networks. Saving replaces any legacy unrestricted
+access with the selected interfaces.
+
+Enter upstream IPv4 or IPv6 addresses separated by commas or whitespace.
+Leave the WebAdmin field blank or enter `-` at the console to use the
+router's own resolvers. Pressing Enter at a console prompt accepts its
+displayed default. Apply the change and test a lookup from a trusted
+client. Verify an untrusted client cannot use the router as a resolver.
+
+**System → DNS Servers** sets the appliance's own resolvers. **DHCP** sets
+the resolver addresses advertised to clients. With both DHCP DNS fields
+blank, clients receive the router as their resolver only when forwarding
+is available on their DHCP interface. Otherwise they receive no resolver.
+Adding a trusted DNS interface does not extend the DHCP pool to that network.
+
 ## Recover management access
 
 ### A change disconnected the client

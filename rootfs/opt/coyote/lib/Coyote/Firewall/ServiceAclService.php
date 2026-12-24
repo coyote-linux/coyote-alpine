@@ -2,6 +2,7 @@
 
 namespace Coyote\Firewall;
 
+use Coyote\Config\ServiceAccess;
 use Coyote\Util\Logger;
 
 /**
@@ -269,10 +270,6 @@ class ServiceAclService
             return;
         }
 
-        $httpPort = $config['http_port'] ?? 80;
-        $httpsPort = $config['https_port'] ?? 443;
-        $httpsOnly = $config['https_only'] ?? false;
-
         // Check for allowed hosts from both services.webadmin.allowed_hosts and firewall.sets.admin_hosts
         $allowedHosts = $config['allowed_hosts'] ?? [];
         $firewallAdminHosts = $firewallConfig['sets']['admin_hosts'] ?? [];
@@ -282,13 +279,7 @@ class ServiceAclService
             $hasAdminHosts = !empty($allowedHosts) || !empty($firewallAdminHosts['elements'] ?? []);
         }
 
-        // Build port list
-        $ports = [];
-        if (!$httpsOnly) {
-            $ports[] = $httpPort;
-        }
-        $ports[] = $httpsPort;
-        $portList = implode(', ', $ports);
+        $portList = implode(', ', ServiceAccess::webAdminPorts($config));
 
         // Route web admin traffic to webadmin-hosts chain
         $this->localAclRules[] = "tcp dport { {$portList} } jump webadmin-hosts";

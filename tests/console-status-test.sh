@@ -31,7 +31,7 @@ case "$*" in
         echo 'interface: wg0' ;;
     'link show dev wg0') echo '3: wg0: <POINTOPOINT,UP,LOWER_UP> state UNKNOWN' ;;
     'show interfaces') [ -f /tmp/stopped ] || echo wg0 ;;
-    'openvpn.client status'|'--nodeps haproxy status'|'strongswan status')
+    'coyote-webadmin status'|'haproxy status'|'openvpn.client status'|'--nodeps haproxy status'|'strongswan status')
         [ ! -f /tmp/stopped ] || exit 3 ;;
     *) echo "$*" >>/tmp/unexpected; exit 1 ;;
 esac
@@ -143,6 +143,14 @@ has '/vpn'
 has '/loadbalancer'
 has 'State: active'
 ! grep -Eq 'TEST-SECRET|Warning:|Fatal error:|not yet implemented' /tmp/report || exit 1
+# Menu navigation and both direct CLI shortcuts are read-only until confirmed.
+printf '3\n5\n0\n0\n7\n4\n0\n0\n0\ny\n' | timeout 5 php tui/menu.php >/tmp/report 2>&1
+has 'Router Service Access (INPUT)'
+has 'DNS Forwarding - disabled'
+printf '0\n' | check 0 bin/coyote-cli dns
+has 'Enable forwarding'
+printf '0\n' | check 0 bin/coyote-cli firewall services
+has 'Add permission'
 sha256sum -c /tmp/before
 touch /tmp/stopped
 check 1 bin/vpn-status

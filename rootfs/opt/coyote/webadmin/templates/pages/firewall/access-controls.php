@@ -9,6 +9,7 @@ $sshPort = $sshPort ?? 22;
 
 <div class="page-header">
     <a href="/firewall" class="btn btn-small">&larr; Back to Firewall</a>
+    <a href="/firewall/services" class="btn btn-small">Router Service Access</a>
 </div>
 
 <div class="dashboard-grid">

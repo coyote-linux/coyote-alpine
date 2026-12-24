@@ -5,6 +5,7 @@ namespace Coyote\Tests\Unit;
 use Coyote\Config\ConfigManager;
 use Coyote\Config\ConfigValidator;
 use Coyote\Config\RunningConfig;
+use Coyote\Firewall\ServiceAclService;
 use Coyote\System\Services;
 use Coyote\System\Subsystem\SubsystemManager;
 use PHPUnit\Framework\TestCase;
@@ -28,6 +29,15 @@ final class ServiceConfigurationTest extends TestCase
         self::assertTrue(Services::configured('strongswan', $config));
         $config->set('loadbalancer.enabled', true);
         self::assertTrue(Services::configured('haproxy', $config));
+    }
+
+    public function testHttpsManagementDoesNotGrantAccessToHttpListeners(): void
+    {
+        $acl = new ServiceAclService();
+        $default = $acl->buildServiceAcls(['webadmin' => ['allowed_hosts' => ['192.0.2.2/32']]]);
+        self::assertContains('tcp dport { 443 } jump webadmin-hosts', $default['coyote-local-acls']);
+        $legacy = $acl->buildServiceAcls(['webadmin' => ['http_port' => 8080]]);
+        self::assertContains('tcp dport { 443, 8080 } jump webadmin-hosts', $legacy['coyote-local-acls']);
     }
 
     public function testSshPortChangesMoveFirewallAndListenerInOneTrial(): void

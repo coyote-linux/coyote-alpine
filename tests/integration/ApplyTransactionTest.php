@@ -84,6 +84,18 @@ class ApplyTransactionTest extends TestCase
         self::assertSame($this->live, $this->config->getRunningConfig()->toArray());
     }
 
+    public function testStaleConsoleEditorCannotOverwriteNewerConfiguration(): void
+    {
+        $this->config->discardWorkingConfig();
+        $candidate = $this->config->getRunningConfig();
+        $original = $candidate->toArray();
+        $original['system']['hostname'] = 'outdated';
+        $result = $this->service->apply($candidate->set('services.dns.enabled', true), $original);
+        self::assertFalse($result['success']);
+        self::assertStringContainsString('changed while editing', $result['message']);
+        $this->assertRestored();
+    }
+
     public function testAbsentWatchdogAndInvalidCandidatesDoNotMutate(): void
     {
         unlink(COYOTE_RUNNING_CONFIG . '/watchdog');

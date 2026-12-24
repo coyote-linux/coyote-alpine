@@ -9,8 +9,14 @@ import time
 from contextlib import contextmanager, suppress
 
 
+def acceleration():
+    if os.access('/dev/kvm', os.R_OK | os.W_OK):
+        return ['-accel', 'kvm', '-cpu', 'host']
+    return ['-accel', 'tcg', '-cpu', 'max']
+
+
 @contextmanager
-def boot(disk, *, media=None, network=True):
+def boot(disk, *, media=None, network=True, links=()):
     """One boot per process. The caller owns a private directory and raw disk."""
     args = [
         'qemu-system-x86_64', '-machine', 'pc', '-m', '1024', '-smp', '2',
@@ -18,15 +24,15 @@ def boot(disk, *, media=None, network=True):
         '-drive', 'if=none,id=target,file=disk.raw,format=raw',
         '-device', 'virtio-blk-pci,drive=target,bootindex=2',
     ]
-    if os.access('/dev/kvm', os.R_OK | os.W_OK):
-        args += ['-accel', 'kvm', '-cpu', 'host']
-    else:
-        args += ['-accel', 'tcg', '-cpu', 'max']
+    args += acceleration()
     if network:
         # Let QEMU allocate a private loopback port. Restrict guest egress.
         args += ['-nic', 'user,model=virtio-net-pci,restrict=on,hostfwd=tcp:127.0.0.1:0-:443']
     else:
         args += ['-nic', 'none']
+    for index, link in enumerate(links, 1):
+        args += ['-netdev', f'socket,id=link{index},fd={link.fileno()}',
+                 '-device', f'virtio-net-pci,netdev=link{index},mac=52:54:00:00:01:{index:02x}']
     if media:
         (disk.parent / 'media').symlink_to(media.resolve())
         args += ['-drive', 'if=none,id=install,file=media,format=raw,readonly=on']
@@ -38,7 +44,8 @@ def boot(disk, *, media=None, network=True):
     host, guest = socket.socketpair()
     with host, guest:
         host.settimeout(15)
-        with subprocess.Popen(args, cwd=disk.parent, stdin=guest, stdout=guest) as proc:
+        fds = [link.fileno() for link in links]
+        with subprocess.Popen(args, cwd=disk.parent, stdin=guest, stdout=guest, pass_fds=fds) as proc:
             guest.close()
             try:
                 with host.makefile('rb') as reader:

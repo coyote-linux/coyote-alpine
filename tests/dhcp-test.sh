@@ -127,10 +127,21 @@ check(str_contains(file_get_contents($path), "port=0\ndhcp-option=option:router,
     'DHCP-only service advertised itself as a resolver');
 $combined = $config;
 $combined['services']['dns'] = $dns['services']['dns'];
+$combined['services']['dns']['interfaces'] = ['eth1'];
 applyDhcp($combined, 'status checkconfig restart status');
 $fragment = file_get_contents($path);
 check(!str_contains($fragment, 'port=0') && str_contains($fragment, 'server=192.0.2.20')
     && str_contains($fragment, 'dhcp-range=') && !str_contains($fragment, 'option:dns-server'), 'combined DNS and DHCP failed');
+$separate = $combined;
+$separate['services']['dns']['interfaces'] = ['eth2'];
+check($service->hasChanges($separate, $combined), 'DNS listener edit ignored');
+applyDhcp($separate, 'status checkconfig restart status');
+$fragment = file_get_contents($path);
+check(str_contains($fragment, "interface=eth2\nno-dhcp-interface=eth2\n")
+    && str_contains($fragment, "dhcp-option=option:dns-server\n"), 'DNS-only interface changed DHCP service');
+$separate['services']['dhcpd']['enabled'] = false;
+applyDhcp($separate, 'status checkconfig restart status');
+check(file_get_contents($path) === "interface=eth2\nno-resolv\nserver=192.0.2.20\nserver=2001:db8::123\n", 'DNS-only interfaces ignored');
 touch('/tmp/fail-stop');
 applyDhcp([], 'status stop', false);
 unlink('/tmp/fail-stop');

@@ -54,6 +54,49 @@ async function checkPatterns(page) {
     }
 }
 
+async function checkServiceEditors(page) {
+    // Keep browser edits in the draft. The three-VM suite tests the live rules.
+    await page.goto('/dns');
+    await page.selectOption('#enabled', '1');
+    await page.fill('#forwarders', '192.0.2.53, 2001:db8::53');
+    await page.getByRole('button', { name: 'Save DNS Forwarding' }).click();
+    await page.getByText('Select at least one trusted interface', { exact: false }).waitFor();
+    await page.selectOption('#enabled', '1');
+    await page.check('input[name="interfaces[]"][value="eth0"]');
+    await page.fill('#forwarders', '192.0.2.53, 2001:db8::53');
+    await page.getByRole('button', { name: 'Save DNS Forwarding' }).click();
+    await page.locator('.alert-success').waitFor();
+    assert.equal(await page.inputValue('#forwarders'), '192.0.2.53\n2001:db8::53');
+    assert.ok(await page.isChecked('input[name="interfaces[]"][value="eth0"]'));
+
+    await page.goto('/firewall');
+    await page.getByRole('link', { name: 'Router Service Access' }).click();
+    assert.equal(await page.title(), 'Router Service Access');
+    assert.equal(await page.locator('nav a.active').getAttribute('href'), '/firewall');
+    await page.selectOption('#interface', 'eth0');
+    await page.fill('#source', '192.0.2.0/24');
+    await page.fill('#destination', '10.0.2.15');
+    await page.selectOption('#protocol', 'udp');
+    await page.fill('#destination_port', '1194');
+    await page.getByRole('button', { name: 'Add Permission' }).click();
+    await page.getByText('UDP/1194').waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), page.viewportSize().width);
+    await page.getByRole('link', { name: 'Edit', exact: true }).click();
+    assert.equal(await page.inputValue('#protocol'), 'udp');
+    await page.fill('#source', '192.0.2.2');
+    await page.getByRole('button', { name: 'Save Permission' }).click();
+    await page.getByRole('cell', { name: '192.0.2.2', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.getByText('No router service permissions', { exact: false }).waitFor();
+    await page.goto('/apply');
+    page.once('dialog', dialog => dialog.accept());
+    await page.getByRole('button', { name: 'Discard Changes' }).click();
+    await page.getByText('No configuration changes pending.', { exact: true }).waitFor();
+    await page.goto('/dns');
+    assert.equal(await page.inputValue('#enabled'), '0');
+    console.log('PASS Chromium DNS and router service forms, mobile layout and draft discard');
+}
+
 async function main() {
     const [baseURL, password, certificate] = JSON.parse(readFileSync(0, 'utf8'));
     const host = new URL(baseURL);
@@ -81,6 +124,7 @@ async function main() {
         await page.waitForURL('**/dashboard');
         await checkNavigation(page, 1280, 800);
         await checkNavigation(page, 390, 844);
+        await checkServiceEditors(page);
         await checkPatterns(page);
         assert.deepEqual(errors, []);
         console.log('PASS Chromium navigation, page titles, mobile layout and native form validation');

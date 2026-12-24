@@ -2,6 +2,7 @@
 
 <div class="card">
     <h3>System Services</h3>
+    <p><a href="/dns">Configure DNS forwarding</a> or <a href="/firewall/services">allow access to router services</a>.</p>
     <p>Manage runtime service state from this page. Startup persistence is controlled by the Coyote configuration system.</p>
     <p class="text-muted"><em>Core services (Web Server, SSH) start automatically. Use <a href="/firewall/access">Firewall Access Controls</a> to manage access.</em></p>
     <div class="table-scroll" role="region" aria-label="System services" tabindex="0">

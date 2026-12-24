@@ -75,6 +75,7 @@ class FirewallSubsystem extends AbstractSubsystem
             'services.webadmin.enabled',
             'services.webadmin.allowed_hosts',
             'services.webadmin.http_port',
+            'services.webadmin.https_only',
             'services.webadmin.https_port',
         ];
     }

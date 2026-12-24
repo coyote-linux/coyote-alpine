@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import requests
 import urllib3
 
+import qemu_network
 from qemu_console import boot
 
 
@@ -357,13 +358,37 @@ def fresh_install(work, media, version, candidate):
         reset_and_restore(disk, version)
 
 
+def network_install(work, iso, version, candidate, kernel):
+    disk, installed = install(work, iso)
+    check(installed == version and slot(disk) == candidate, 'Network guest differs from the signed candidate')
+    admin = secrets.token_hex(12)
+
+    def login(vm, first):
+        if first:
+            enroll(vm, admin, version)
+        else:
+            vm.expect('login:', 180)
+        web = Web(vm, admin, version)
+        # Each network assertion must establish a fresh connection after rule
+        # changes. Console interaction can also outlast lighttpd's idle timer.
+        web.http.headers['Connection'] = 'close'
+        return web
+
+    qemu_network.exercise(disk, kernel, login)
+    check(pending(disk) is None and slot(disk) == candidate, 'Unexpected firmware state after network tests')
+    report('All multi-VM network checks passed')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('version')
-    parser.add_argument('baseline_iso', type=Path)
+    parser.add_argument('baseline_iso', type=Path, nargs='?')
+    parser.add_argument('--network-only', action='store_true')
     parser.add_argument('--jobs', type=int, choices=range(1, 4), default=1)
     args = parser.parse_args()
+    if args.network_only == bool(args.baseline_iso):
+        parser.error('Specify either an older baseline ISO or --network-only')
     logging.basicConfig(level=logging.INFO, format='QEMU [%(threadName)s] %(message)s')
     out, version = args.output, args.version
     candidate = [hashlib.sha256((out / name).read_bytes()).hexdigest()
@@ -376,8 +401,11 @@ def main():
         installer = (out / 'initramfs-installer.cpio.gz').read_bytes()
         subprocess.run(['xorriso', '-osirrox', 'on', '-indev', iso, '-extract', '/boot/initramfs.gz',
                         work / 'iso-initramfs'], check=True, timeout=60, stdout=subprocess.DEVNULL)
-        check((work / 'iso-initramfs').read_bytes() == installer == fat(usb, 'mtype', '::/boot/initramfs.gz'),
-              'Installer media do not match the signed installer initramfs')
+        check((work / 'iso-initramfs').read_bytes() == installer, 'ISO does not match signed installer initramfs')
+        if args.network_only:
+            network_install(work / 'network', iso, version, candidate, out / 'vmlinuz')
+            return
+        check(installer == fat(usb, 'mtype', '::/boot/initramfs.gz'), 'USB does not match signed installer initramfs')
         jobs = [
             pool.submit(upgrade_and_recover, work, args.baseline_iso, version,
                         out / f'coyote-update-{version}.tar.gz', candidate),
@@ -386,6 +414,8 @@ def main():
         ]
         for job in jobs:
             job.result()
+        # Keep the three-VM lab separate from the single-guest jobs to bound peak RAM.
+        network_install(work / 'network', iso, version, candidate, out / 'vmlinuz')
     report('All installed-disk checks passed')
 
 

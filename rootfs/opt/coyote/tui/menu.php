@@ -164,11 +164,11 @@ function confirm(string $message): bool
 }
 
 /** The local watchdog owns expiry even if this terminal disconnects. */
-function applyConsoleConfig(RunningConfig $candidate): bool
+function applyConsoleConfig(RunningConfig $candidate, ?array $original = null): bool
 {
     try {
         $service = new ApplyService();
-        $result = $service->apply($candidate);
+        $result = $service->apply($candidate, $original);
         if ($result['success'] && $result['requiresCountdown']) {
             showInfo($result['message']);
             echo "Keep these settings? (y/N): ";
@@ -195,5 +195,9 @@ function applyConsoleConfig(RunningConfig $candidate): bool
     }
 }
 
-// Run main menu
-mainMenu();
+// The CLI shortcuts use the same interactive confirmation and rollback path.
+match (array_slice($argv, 1)) {
+    ['firewall', 'services'] => routerServiceMenu(),
+    ['dns'] => dnsForwardingMenu(),
+    default => mainMenu(),
+};

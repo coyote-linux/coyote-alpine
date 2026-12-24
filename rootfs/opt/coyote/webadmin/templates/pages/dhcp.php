@@ -55,7 +55,7 @@
             <div class="form-group">
                 <label for="dns1">Primary DNS Server</label>
                 <input type="text" id="dns1" name="dns1" value="<?= htmlspecialchars(($dhcpConfig['dns_servers'][0] ?? '')) ?>" placeholder="1.1.1.1">
-                <small>Enter a DNS server reachable by clients. With DNS forwarding off, leaving both fields blank gives clients no DNS server.</small>
+                <small>Enter a DNS server reachable by clients. Leave both fields blank to advertise this router only when <a href="/dns">DNS forwarding</a> trusts the DHCP interface. Otherwise clients receive no resolver.</small>
             </div>
 
             <div class="form-group">

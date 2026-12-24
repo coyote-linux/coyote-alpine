@@ -18,7 +18,8 @@ class DhcpSubsystem extends AbstractSubsystem
 
     public function getConfigKeys(): array
     {
-        return ['services.dhcpd', 'services.dns.enabled', 'services.dns.forwarders'];
+        return ['services.dhcpd', 'services.dns.enabled', 'services.dns.forwarders',
+            'services.dns.interfaces', 'services.dns.allow_all'];
     }
 
     public function hasChanges(array $working, array $running): bool
@@ -52,7 +53,23 @@ class DhcpSubsystem extends AbstractSubsystem
         $stopped = $status['code'] === 3;
 
         // The helper syntax-checks the fragment before its atomic replacement.
-        $fragment = $enabled ? $this->render($dhcp, $forwarding) : '';
+        $interfaces = $dns['interfaces'] ?? [];
+        $serveDhcpClients = $forwarding && (($dns['allow_all'] ?? false)
+            || in_array($dhcp['interface'] ?? '', $interfaces, true));
+        $fragment = $enabled ? $this->render($dhcp, $forwarding, $serveDhcpClients) : '';
+        // dnsmasq shares its interface list between DNS and DHCP. Permit DNS
+        // on the extra interfaces without extending the lease pool to them.
+        if ($forwarding && !($dns['allow_all'] ?? false)) {
+            foreach ($interfaces as $name) {
+                if ($enabled && $name === $dhcp['interface']) {
+                    continue;
+                }
+                $fragment .= "interface={$name}\n";
+                if ($enabled) {
+                    $fragment .= "no-dhcp-interface={$name}\n";
+                }
+            }
+        }
         if ($forwarding && !empty($dns['forwarders'])) {
             $fragment .= "no-resolv\n";
             foreach ($dns['forwarders'] as $server) {
@@ -88,7 +105,7 @@ class DhcpSubsystem extends AbstractSubsystem
         return $this->success($enabled ? "DHCP server configured on {$dhcp['interface']}" : 'DHCP server disabled');
     }
 
-    private function render(array $dhcp, bool $forwarding): string
+    private function render(array $dhcp, bool $forwarding, bool $serveDhcpClients): string
     {
         $range = [$dhcp['range_start'], $dhcp['range_end']];
         if (($dhcp['subnet_mask'] ?? '') !== '') {
@@ -105,7 +122,7 @@ class DhcpSubsystem extends AbstractSubsystem
         }
         if ($dhcp['dns_servers'] ?? []) {
             $lines[] = 'dhcp-option=option:dns-server,' . implode(',', $dhcp['dns_servers']);
-        } elseif (!$forwarding) {
+        } elseif (!$serveDhcpClients) {
             // Do not advertise the appliance as a resolver when it cannot answer.
             $lines[] = 'dhcp-option=option:dns-server';
         }

@@ -79,6 +79,7 @@ $forbidden = [
     ['write-file', ['/etc/shadow'], 'data'], ['write-file', ['/etc/hostname', '/tmp/file']],
     ['write-file', ['/etc/dnsmasq.d/../../etc/passwd'], 'data'],
     ['write-file', ['/etc/dnsmasq.d/dhcp.conf'], "interface=eth0\ndhcp-script=/tmp/script\n"],
+    ['write-file', ['/etc/dnsmasq.d/dhcp.conf'], "no-dhcp-interface=*\n"],
     ['write-file', ['/etc/dnsmasq.d/dhcp.conf'], "port=5353\n"],
     ['write-file', ['/etc/dnsmasq.d/dhcp.conf'], "server=example.com\n"],
     ['write-file', ['/etc/conf.d/ntpd'], 'NTPD_OPTS="-N -p $(id)"' . "\n"],
@@ -143,5 +144,16 @@ foreach (['ntp' => ['servers' => ['$(id)']], 'dhcpd' => ['domain' => "example\nc
     $unsafe['services'][$service] = $values;
     denied(fn() => ApplyPolicy::validateConfig($config, $unsafe, false), "unsafe persisted {$service}");
 }
+
+$conflict = $config;
+$conflict['services']['ssh']['port'] = 8888;
+$conflict['firewall']['rules'][] = [
+    'chain' => 'input', 'action' => 'accept', 'interface' => 'eth1', 'source' => '192.0.2.2',
+    'destination' => '192.0.2.1', 'protocol' => 'tcp', 'destination_port' => 8888,
+];
+denied(fn() => ApplyPolicy::validateConfig($config, $conflict, false), 'SSH moved onto a granted service port');
+$conflict['services']['ssh']['port'] = 53;
+$conflict['services']['dns']['enabled'] = true;
+denied(fn() => ApplyPolicy::validateConfig($config, $conflict, false), 'SSH on DNS forwarding port');
 
 echo 'PASS WebAdmin policy, ' . count($allowed) . ' allowed, ' . count($forbidden) . " denied, malformed requests and configuration isolation\n";

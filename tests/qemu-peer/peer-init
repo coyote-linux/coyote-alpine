@@ -1,0 +1,17 @@
+#!/bin/sh
+# This PID 1 runs only on the disposable LAN and WAN clients. The serial
+# port is a private socketpair to the harness, never a network listener.
+set -e
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+stty -echo
+ip link set lo up
+ip link set eth0 up
+echo PEER-READY
+while IFS= read -r command; do
+    status=0
+    sh -ec "$command" </dev/null || status=$?
+    printf '\nPEER-EXIT %d\n' "$status"
+done

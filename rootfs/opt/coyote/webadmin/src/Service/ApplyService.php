@@ -56,9 +56,9 @@ class ApplyService
     }
 
     /** Console callers supply their own draft and cannot silently replace a web draft. */
-    public function apply(?RunningConfig $console = null): array
+    public function apply(?RunningConfig $console = null, ?array $original = null): array
     {
-        return ConfigLock::run(function () use ($console) {
+        return ConfigLock::run(function () use ($console, $original) {
             if (ConfigLock::pending()) {
                 return $this->result(false, 'Confirm or cancel the pending configuration first.');
             }
@@ -67,6 +67,9 @@ class ApplyService
             }
 
             $previous = $this->config->getRunningConfig()->toArray();
+            if ($original !== null && $previous !== $original) {
+                return $this->result(false, 'Configuration changed while editing. Reload the settings and try again.');
+            }
             $candidate = ($console ?? $this->config->getWorkingConfig())->toArray();
             $errors = (new ConfigValidator())->validate($candidate);
             if ($errors) {

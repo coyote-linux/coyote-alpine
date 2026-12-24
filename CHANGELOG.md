@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added **Firewall → Router Service Access** and **DNS Forwarding** in WebAdmin, with matching console menus and interactive `coyote-cli firewall services` and `coyote-cli dns` commands.
+- Added `make test-network` and included three-VM tests in the release gate for DHCP, DNS, firewall policy, NAT, VPN traffic, HAProxy failover, certificate replacement and cold boot.
 - Added `make release-gate` to verify signed builds, run required tests and exercise ISO and USB installs, enrollment, configuration recovery, upgrades and rollback in QEMU.
 - Added an [administrator guide](docs/administration.md) covering first access, when changes take effect, restoring access and troubleshooting.
 - Added regression tests for all 16 optional feature combinations, installed WebAdmin access, Rescue Mode reset and console backup restore.
@@ -15,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 #### Appliance management
+- Limited the default WebAdmin host allowlist to HTTPS. HTTP listeners on TCP 80 now require an explicit grant. Existing explicit WebAdmin HTTP settings are preserved.
+- Applied DNS interface changes independently of the DHCP pool and stopped advertising the router as a default resolver on untrusted DHCP interfaces.
 - Clarified which WebAdmin actions stage a shared draft, take effect immediately or require confirmation.
 - Unified the console entry points. Static routes can be edited at the console. NAT, VPN and load balancing show status there and are edited in WebAdmin.
 - Separated temporary service actions from saved startup settings. Firmware trials now require successful startup of configured services.

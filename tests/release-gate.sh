@@ -7,22 +7,24 @@ fail() { printf 'Release gate failed: %s\n' "$*" >&2; exit 1; }
 mode=$1
 version=$2
 case "$mode" in
-    test-release|test-qemu|release-gate) ;;
-    *) fail 'Use make test-release, test-qemu or release-gate from build/' ;;
+    test-release|test-qemu|test-network|release-gate) ;;
+    *) fail 'Use make test-release, test-qemu, test-network or release-gate from build/' ;;
 esac
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Invalid release version'
 # Resolve paths before moving from build/ to the repository root.
 out=$(realpath "${GATE_OUTPUT:-../output}")
 key=$(realpath "${GATE_PUBLIC_KEY:-../rootfs/etc/coyote/keys/firmware-signing.pub}")
-if [[ $mode != test-release ]]; then
+if [[ $mode == test-qemu || $mode == release-gate ]]; then
     [[ -f ${BASELINE_ISO:-} ]] || fail 'Set BASELINE_ISO to an older trusted installer ISO'
     baseline=$(realpath "$BASELINE_ISO")
-    for cmd in qemu-system-x86_64 mtype mdir xorriso python3; do
+fi
+if [[ $mode != test-release ]]; then
+    for cmd in qemu-system-x86_64 mtype mdir xorriso python3 cpio; do
         command -v "$cmd" >/dev/null || fail "Missing $cmd"
     done
     python3 -c 'import requests, urllib3'
 fi
-if [[ $mode != test-qemu ]]; then
+if [[ $mode == test-release || $mode == release-gate ]]; then
     phpunit=$(command -v "${PHPUNIT:-phpunit}") || fail 'Install PHPUnit 11 or set PHPUNIT to its executable'
     phpunit=$(realpath "$phpunit")
 fi
@@ -51,9 +53,12 @@ for file in "$out/vmlinuz" "$out/initramfs.cpio.gz" "$out/initramfs-installer.cp
 done
 if [[ $mode != test-release ]]; then
     checksum "$iso"
+    files+=("$iso" "$iso.sha256")
+fi
+if [[ $mode == test-qemu || $mode == release-gate ]]; then
     checksum "$baseline"
     [[ -s $usb && ! $iso -ef $baseline ]] || fail 'Need candidate USB image and a distinct baseline ISO'
-    files+=("$iso" "$iso.sha256" "$usb" "$baseline" "$baseline.sha256")
+    files+=("$usb" "$baseline" "$baseline.sha256")
 fi
 # Reject a concurrent rebuild, and give the operator exact artifact hashes.
 sha256sum "${files[@]}" > "$work/manifest"
@@ -81,7 +86,7 @@ required() {
     fi
 }
 
-if [[ $mode != test-qemu ]]; then
+if [[ $mode == test-release || $mode == release-gate ]]; then
     # Keep discovery for new suites, but don't silently lose coverage if a
     # required script is missing from a checkout or source distribution.
     for test in tests/{api,boot-services,certificate,config-backup,config-recovery,console-status,dhcp}-test.sh \
@@ -103,10 +108,13 @@ if [[ $mode != test-qemu ]]; then
         esac
     done
 fi
-if [[ $mode != test-release ]]; then
+if [[ $mode == test-network ]]; then
+    python3 -Bu tests/qemu-regression.py "$out" "$version" --network-only
+elif [[ $mode != test-release ]]; then
     python3 -Bu tests/qemu-regression.py "$out" "$version" "$baseline" --jobs "${QEMU_JOBS:-1}"
 fi
 sha256sum --check --quiet "$work/manifest" || fail 'Candidate changed while under test'
 sha256sum "$firmware" "$archive"
-if [[ $mode != test-release ]]; then sha256sum "$iso" "$usb"; fi
+if [[ $mode != test-release ]]; then sha256sum "$iso"; fi
+if [[ $mode == test-qemu || $mode == release-gate ]]; then sha256sum "$usb"; fi
 echo "PASS $mode for Coyote $version"

@@ -3,6 +3,8 @@
 namespace Coyote\System;
 
 use Coyote\Config\ConfigValidator;
+use Coyote\Config\RunningConfig;
+use Coyote\Config\ServiceAccess;
 use InvalidArgumentException;
 
 /**
@@ -220,6 +222,8 @@ final class ApplyPolicy
         }
         foreach (explode("\n", rtrim($data, "\n")) as $line) {
             if ($line === 'port=0' || $line === 'no-resolv'
+                || (str_starts_with($line, 'no-dhcp-interface=')
+                    && preg_match(self::IFACE, substr($line, strlen('no-dhcp-interface='))))
                 || (str_starts_with($line, 'server=') && filter_var(substr($line, 7), FILTER_VALIDATE_IP))) {
                 continue;
             }
@@ -318,6 +322,19 @@ final class ApplyPolicy
         }
         if ((new ConfigValidator())->validate($candidate)) {
             throw new InvalidArgumentException('Invalid system configuration');
+        }
+
+        // Moving SSH onto a granted service port would bypass its host list.
+        $sshPort = $candidate['services']['ssh']['port'] ?? 22;
+        if ($sshPort === 53 && ($candidate['services']['dns']['enabled'] ?? false)) {
+            throw new InvalidArgumentException('Choose a different SSH port before enabling DNS forwarding on port 53.');
+        }
+        if ($sshPort !== ($current['services']['ssh']['port'] ?? 22)) {
+            foreach (ServiceAccess::grants(new RunningConfig($candidate)) as $grant) {
+                if ($grant['protocol'] === 'tcp' && (int)$grant['destination_port'] === $sshPort) {
+                    throw new InvalidArgumentException('Remove the router service permission on the new SSH port first.');
+                }
+            }
         }
 
         // These values are also used by the boot-time generator, outside the helper.

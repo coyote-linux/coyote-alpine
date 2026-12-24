@@ -20,8 +20,9 @@ firmware, update archive and both installers. Re-run after any rebuild.
 | Target | Coverage |
 |---|---|
 | `make test-release` | Verify signed artifacts, run PHPUnit and all standalone `*-test.sh` and `*-test.php` suites, including a PHP CGI upload of this update archive. |
+| `make test-network` | Verify signed artifacts and run the [three-VM network checks](#three-vm-network-checks) using the candidate ISO alone as installation media. |
 | `make test-qemu BASELINE_ISO=/path/to/older-installer.iso` | Verify artifacts and run the installed-system scenarios below. |
-| `make release-gate BASELINE_ISO=/path/to/older-installer.iso QEMU_JOBS=3` | Require both stages and run the three guest scenarios in parallel. Omit `QEMU_JOBS` for serial execution. |
+| `make release-gate BASELINE_ISO=/path/to/older-installer.iso QEMU_JOBS=3` | Run the required suites, then the ISO, USB and upgrade jobs in parallel, followed by the three-VM checks. Omit `QEMU_JOBS` for serial jobs. |
 
 ### Prerequisites
 
@@ -37,9 +38,12 @@ firmware, update archive and both installers. Re-run after any rebuild.
   Set `PHPUNIT` to the path of a PHPUnit 11 executable or wrapper if it is
   outside `PATH`. It must pass through the arguments, normal summary and exit
   status. The HAProxy privilege test requires working `unshare --map-auto`.
-- For `test-qemu`, install `qemu-system-x86_64` with PC BIOS and user networking,
-  `mtools`, `xorriso` and Python 3 with `requests` and `urllib3`. Supply both
-  candidate installers and the ISO checksum. Use a trusted, older `BASELINE_ISO`
+- For `test-network` and `test-qemu`, install `qemu-system-x86_64` with PC BIOS,
+  user networking and socket networking, `mtools`, `xorriso`, GNU `cpio`,
+  `find` and Python 3 with `requests` and `urllib3`. Supply the candidate
+  ISO with its checksum. The peer guests use the custom kernel's built-in
+  serial console, virtio networking and initramfs support.
+- For `test-qemu` also supply the USB image and a trusted, older `BASELINE_ISO`
   with its adjacent `.sha256` file. It must support local enrollment, console
   management access, the `coyote-boot-success` service, WebAdmin and signed
   upgrades with the candidate's key. Prefer an earlier kernel to exercise
@@ -63,10 +67,12 @@ beta ISO and checksum to test upgrades from that actual release in future.
 
 ### QEMU scenarios
 
-QEMU uses KVM when accessible and otherwise uses software emulation. Allow 1 GiB
-of guest RAM per job (`QEMU_JOBS=1` through `3`) and space in `TMPDIR` for four
-sparse 8 GiB disks. Only private disk images and read-only media are attached.
-Each guest uses restricted user networking with a random loopback HTTPS port.
+QEMU uses KVM when accessible and otherwise uses software emulation. Allow
+1 GiB per parallel job (`QEMU_JOBS=1` through `3`) and 2.5 GiB for the separate
+network stage. The full run uses five sparse 8 GiB disks in `TMPDIR` plus a
+temporary peer initramfs. Only private disk images and read-only media are
+attached. Each appliance uses restricted user networking with a random
+loopback HTTPS port.
 The client accepts the guest's self-signed certificate on that isolated link.
 Passwords are generated per install. The harness uses the real VGA console
 and keyboard, waits for prompts with timeouts and removes temporary disks on exit.
@@ -98,10 +104,76 @@ and keyboard, waits for prompts with timeouts and removes temporary disks on exi
    configuration with an unconfirmed trial. Restore the NIC, check automatic
    rollback against the original kernel, initramfs and filesystem hashes and
    sign in with the original credentials.
+5. **Three-VM network checks.** Install a separate copy of the candidate and
+   exercise traffic across the appliance as described below. The same scenario
+   runs standalone with `make test-network`.
 
-`make test-boot` remains an interactive smoke test. The manual scenarios below
-cover additional cases such as multi-interface changes, real peer traffic and
-offline recovery edits.
+### Three-VM network checks
+
+From `build/`, run `make iso` and then `make test-network` in separate
+invocations. To retest existing artifacts, run only the second command.
+The [network harness](qemu_network.py) uses the signed kernel and a temporary
+initramfs made from the verified Alpine filesystem and [peer scripts](qemu-peer/).
+The two diskless peers use private serial consoles. The router boots its
+unmodified installed disk. No TAP devices, host routing changes, external
+DNS servers or Internet access are needed.
+
+| Link | Coyote | Other endpoint |
+|---|---|---|
+| Management | `eth0` via DHCP | Restricted QEMU user network, HTTPS on a random host loopback port |
+| LAN | `eth1` at `192.0.2.1/24` | DHCP client, TCP and UDP responder, two HTTP backends |
+| WAN | `eth2` at `198.51.100.1/24` | DNS upstream, VPN peer and test client at `.2` with a second address `.3` |
+
+Each data link is a separate Unix socket pair. The peers have no direct
+connection. The harness enrolls at the console, downloads the saved
+configuration over authenticated HTTPS and stages the base network through
+WebAdmin restore. DNS forwarding and router service permissions use their
+own forms and CLI editors. The harness checks the resulting saved settings
+and makes fresh connections across the live router.
+
+- Obtain a lease, verify its gateway and resolver, change the pool, add and
+  remove the last reservation, then force a renewal. Require the DHCP client
+  renewal hook to report the reserved address and correct options.
+- Look up a unique test name and verify the query source at the WAN resolver.
+  Check that the WAN cannot use the router as a resolver. Finally disable
+  DNS, verify DHCP still works, then disable DHCP and require no lease.
+- Verify default denial in both directions. Permit outbound TCP and UDP
+  to one address and confirm the WAN sees the masqueraded source. Restrict
+  a forward from WAN port 8080 to LAN port 9080 by source. Reject the other
+  address and direct WAN connections. Withdraw both permissions, confirm
+  fresh flows fail, cancel the change and require both to work again.
+- Check management isolation and SSH access from the reserved address.
+  Upload and assign a new WebAdmin certificate and matching key separately.
+  Compare the served certificate before and after a cold boot. Reacquire
+  the lease and repeat the routing, access and translation checks.
+- When packaged, test a router-initiated WireGuard session and an IKEv2
+  tunnel with UDP encapsulation. Require live traffic after reboot. Switch
+  IPsec from a shared secret to separate CA-issued identities and require
+  the inbound and outbound IPsec packet counts to increase.
+- When packaged, use an exported OpenVPN TCP client profile and exercise
+  HAProxy primary failure, backup selection and recovery. First verify both
+  listeners are closed to WAN clients by default. Apply temporary INPUT rules
+  restricted to one WAN interface, source, destination and port per service.
+  Check the second source remains blocked, test the permitted client, then
+  cancel and check that new connections are blocked again.
+
+**Management checks**
+
+- Use the DNS Forwarding form to enable a LAN-only resolver with a private
+  upstream. With `coyote-cli dns`, temporarily move trust to the isolated WAN
+  link. Verify the LAN loses DNS and the other peer receives answers. Cancel
+  and verify the original saved configuration and LAN-only access. Disable
+  forwarding through WebAdmin after reboot.
+- Use `coyote-cli firewall services` to grant a single source access to a
+  listener. Confirm from the console. Edit the source in WebAdmin and delete
+  the permission. Compare the full saved configuration after each operation.
+  When packaged, probe the actual HAProxy HTTP or OpenVPN TCP listener from
+  both addresses and check new connections after deletion. Use the WebAdmin
+  form to add the permissions for the post-reboot listener trial.
+
+`make test-boot` remains an interactive smoke test. Use the manual scenarios
+below for additional cases such as offline recovery, physical NICs, VLANs,
+lease-file synchronization and alternative VPN connection modes.
 
 ### Optional Chromium checks
 
@@ -125,8 +197,11 @@ The browser uses a disposable profile with the guest's self-signed public
 key accepted for that process. It signs in directly over HTTPS, opens each
 sidebar destination at desktop and phone widths, checks titles, active links,
 page width and access to the interface editor, and exercises native input
-validation without saving changes. See the [browser acceptance report](browser-acceptance.md)
-for the additional workflows and certificate trust limits.
+validation. At phone width it checks DNS trust validation, stages DNS
+settings, adds, edits and deletes a router service permission, then discards
+the draft and checks that forwarding is still disabled. See the
+[browser acceptance report](browser-acceptance.md) for the additional
+workflows and certificate trust limits.
 
 ### Optional features
 
@@ -180,6 +255,11 @@ tests/firmware-runtime-test.sh
 sh tests/kernel-build-test.sh
 ```
 
+The forwarding suite uses Linux network namespaces to test the generated
+router INPUT rules for IPv4 and IPv6 UDP. It checks a permitted source, a
+second source, another local address and a different listener port, then
+withdraws the grants and checks that new traffic is denied.
+
 To test a full-size multipart upload, pass the archive path and corresponding public key as the two arguments to `tests/firmware-runtime-test.sh`. Keep the archive's signature and checksum alongside it.
 
 ## Manual installed system checks
@@ -204,6 +284,29 @@ Give two guests separate management links and a second NIC on the same private n
 6. **Recovery.** Select Rescue on the installer and check for a shell. On an installed disk select Rescue and check that the recovery menu opens directly. Exercise unavailable Upgrade, Cancel and Back without writing a disk.
 
 ## Image audit and qualification limits
+
+On 2026-12-24 the service editors passed the full release gate with Chrome
+on private build 4.0.209, upgrading from a private 4.0.205 fixture. The
+network checks verified TCP 80 on HAProxy, OpenVPN access, DNS interface
+changes and cancellation. Reduced build 4.0.210 passed `make test-network`
+without the VPN and HAProxy packages. Both used Linux 7.4.0 and Alpine
+3.23.8 with development mode and .NET off. The expanded IPv4 and IPv6 UDP
+INPUT checks passed in a separate `make test-release` run on the same
+4.0.209 firmware and update archive. The three-VM data path is IPv4 only.
+
+On 2026-12-24, `make test-network` passed on private test-signed builds of
+`2113bc4` with Linux 7.4.0 and Alpine 3.23.8. Development mode and .NET were
+off. Build 4.0.204 included all three VPNs and HAProxy. Build 4.0.205 omitted
+those packages and ran the shared network and WebAdmin certificate checks.
+Both used KVM with BIOS, virtio interfaces and an IPv4 data path. The
+listener tests on the full image kept filtering enabled throughout and
+verified that cancelling the INPUT rules closed access again. These runs
+do not qualify IPv6 forwarding, physical hardware or a public preview upgrade.
+
+The same 4.0.204 artifacts passed `make release-gate` with a private 4.0.203
+baseline. The standalone network rerun above added a forced DHCP renewal and
+checked that IPsec counters increased during the test. The reduced image
+received the network checks only.
 
 The P2 checks used test-signed x86_64 build 4.0.199 with Linux 7.4.0, Alpine
 3.23.8, PHP 8.3.36, development mode off and .NET off. Both the full and

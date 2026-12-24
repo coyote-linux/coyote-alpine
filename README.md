@@ -235,9 +235,15 @@ make release-gate BASELINE_ISO=/path/to/older-installer.iso
 ```
 
 The gate checks the signed artifacts, runs the required suites and installs
-both media in disposable BIOS guests. It exits with an error if any required
-check fails or skips. See the [release checks](tests/release-blockers.md)
-for prerequisites, individual targets and remaining manual checks.
+both media in disposable BIOS guests. It also routes traffic between separate
+LAN and WAN guests through an installed Coyote firewall. It exits with an
+error if any required check fails or skips.
+
+Run `make test-network` from `build/` to repeat just the [three-VM network
+checks](tests/release-blockers.md#three-vm-network-checks) on the current ISO
+and signed build artifacts. This target needs no baseline ISO or USB image.
+See the [release checklist](tests/release-blockers.md) for prerequisites and
+remaining manual checks.
 
 ## First boot and management access
 
@@ -258,11 +264,12 @@ The web admin is a PHP application served by lighttpd at `https://<device-ip>/`.
 |---------|-------------|
 | **Dashboard** | System and service status, MRTG graphs when samples are available |
 | **Network** | Interface configuration, VLANs, IPv4 and IPv6 static routes including `default` |
-| **Firewall** | ACLs, rules, address lists, access controls |
+| **Firewall** | Forwarding ACLs, address lists, management allowlists and router service permissions |
 | **NAT** | IPv4 port forwarding for TCP, UDP or both, masquerade rules |
 | **VPN** (optional) | IPsec tunnels, OpenVPN instances and PKI, WireGuard interfaces and peers |
 | **Load Balancer** (optional) | HAProxy frontends, backends, failover and statistics |
 | **DHCP** | IPv4 ranges, client DNS servers and static reservations |
+| **DNS Forwarding** | Trusted interfaces and upstream resolvers for client queries |
 | **Services** | View runtime and startup status, start, stop or restart supported services |
 | **Certificates** | Manual upload and WebAdmin TLS assignment |
 | **System** | Hostname, domain, timezone, appliance DNS, SSH port, UDP syslog, NTP, backups, restore, WebAdmin password, reboot and shutdown |
@@ -278,10 +285,10 @@ Passwords, certificate operations, backup creation and runtime service controls 
 
 ### Operating notes
 
-- **Network and DNS.** Use **System → DNS Servers** for the appliance's own lookups. Clear the field to use DNS from a DHCP interface. **DHCP** controls the addresses advertised to clients. With DNS forwarding disabled, dnsmasq serves DHCP only and blank DNS fields supply no resolver. The DHCPv4 client now identifies itself by its interface MAC across boots. An upstream server may issue a different lease once after upgrade. Bridge membership is unavailable in this build.
+- **Network and DNS.** Use **System → DNS Servers** for the appliance's own lookups. Clear the field to use DNS from a DHCP interface. [DNS Forwarding](docs/administration.md#forward-dns-queries-from-trusted-networks) or `coyote-cli dns` controls trusted client interfaces and upstream resolvers. **DHCP** controls the addresses advertised to clients. With both DNS fields blank, clients receive the router as a resolver only when forwarding trusts their interface. The DHCPv4 client now identifies itself by its interface MAC across boots. An upstream server may issue a different lease once after upgrade. Bridge membership is unavailable in this build.
 - **SSH and logging.** The SSH port under **System** moves the Dropbear listener and its firewall rule together. Port 443 is reserved for HTTPS. Manage trusted hosts under **Firewall**. Send UDP syslog only over a trusted network.
 - **Services.** Start, stop and restart affect the running service only. Apply changes in the feature settings or use **Enable now and at boot** or **Disable now and at boot** where offered in `coyote-config`. The console can edit static routes and shows status for NAT and available VPN and load balancing components. Use WebAdmin to edit these three features. Check live state with `coyote-cli firewall status`, `coyote-cli vpn status` and `coyote-cli lb status`.
-- **VPN and load balancing.** Enable the components when building the image. Set a public endpoint reachable by VPN clients and explicitly allow the required traffic on trusted interfaces. For certificate-based IPsec, select a certificate with its matching private key and issuing CA. HAProxy's statistics listener is restricted to loopback.
+- **VPN and load balancing.** Enable the components when building the image. Use [Firewall → Router Service Access](docs/administration.md#allow-connections-to-a-router-service) or `coyote-cli firewall services` to permit specific clients to reach a listener on the router. The WebAdmin allowlist now covers only HTTPS by default. Give HTTP listeners on port 80 their own permissions. For certificate-based IPsec, select a certificate with its matching private key and issuing CA. HAProxy's statistics listener is restricted to loopback.
 - **Certificates.** Upload a matching certificate and private key, assign it to WebAdmin and verify the served fingerprint. Replace the pair manually before expiry. ACME issuance and automated renewal remain disabled pending a working challenge service and staging validation.
 
 ### WebAdmin API

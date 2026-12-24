@@ -29,6 +29,7 @@
             <?php endif; ?>
             <li><a href="/services" class="<?= ($page ?? '') === 'services' ? 'active' : '' ?>">Services</a></li>
             <li><a href="/dhcp" class="<?= ($page ?? '') === 'dhcp' ? 'active' : '' ?>">DHCP</a></li>
+            <li><a href="/dns" class="<?= ($page ?? '') === 'dns' ? 'active' : '' ?>">DNS Forwarding</a></li>
             <li><a href="/certificates" class="<?= ($page ?? '') === 'certificates' ? 'active' : '' ?>">Certificates</a></li>
             <li><a href="/system" class="<?= ($page ?? '') === 'system' ? 'active' : '' ?>">System</a></li>
             <li><a href="/firmware" class="<?= ($page ?? '') === 'firmware' ? 'active' : '' ?>">Firmware</a></li>

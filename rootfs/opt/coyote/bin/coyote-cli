@@ -26,6 +26,8 @@ function showUsage(): void
     echo "  config validate      Validate running configuration\n";
     echo "\n";
     echo "  firewall status      Show firewall status [--json] [--verbose]\n";
+    echo "  firewall services    Manage access to router services interactively\n";
+    echo "  dns                  Manage DNS forwarding interactively\n";
     echo "  vpn status           Show VPN instance status [--verbose]\n";
     echo "  lb status            Show load balancer status [--verbose]\n";
     echo "\n";
@@ -85,6 +87,11 @@ if (empty($args)) {
 
 $command = $args[0];
 $subcommand = $args[1] ?? '';
+
+if ($args === ['firewall', 'services'] || $args === ['dns']) {
+    require dirname(__DIR__) . '/tui/menu.php';
+    exit(0);
+}
 
 switch ($command) {
     case 'config':

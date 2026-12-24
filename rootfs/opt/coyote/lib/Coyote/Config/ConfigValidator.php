@@ -114,7 +114,7 @@ class ConfigValidator
         return true;
     }
 
-    private function validCidr(mixed $value): bool
+    public static function validCidr(mixed $value): bool
     {
         if (!is_string($value) || !preg_match('~^([^/]+)/(0|[1-9][0-9]{0,2})$~D', $value, $matches)) {
             return false;
@@ -124,7 +124,7 @@ class ConfigValidator
         return filter_var($matches[1], FILTER_VALIDATE_IP) !== false && (int)$matches[2] <= $limit;
     }
 
-    private function validInterfaceName(mixed $value): bool
+    public static function validInterfaceName(mixed $value): bool
     {
         return is_string($value) && preg_match('/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}$/D', $value) === 1;
     }
@@ -141,7 +141,7 @@ class ConfigValidator
 
         $seen = [];
         foreach ($network['interfaces'] ?? [] as $i => $iface) {
-            if (!is_array($iface) || !$this->validInterfaceName($iface['name'] ?? null)) {
+            if (!is_array($iface) || !self::validInterfaceName($iface['name'] ?? null)) {
                 $errors[] = "Invalid interface at index {$i}";
                 continue;
             }
@@ -187,7 +187,7 @@ class ConfigValidator
                 $errors[] = "Missing static address for interface {$name}";
             }
             foreach ($addresses as $index => $address) {
-                if (!$this->validCidr($address)) {
+                if (!self::validCidr($address)) {
                     $errors[] = "Invalid CIDR address for interface {$name} at index {$index}";
                 }
             }
@@ -202,12 +202,12 @@ class ConfigValidator
 
         foreach ($network['routes'] ?? [] as $i => $route) {
             if (!is_array($route) || (($route['destination'] ?? null) !== 'default'
-                && !$this->validCidr($route['destination'] ?? null))) {
+                && !self::validCidr($route['destination'] ?? null))) {
                 $errors[] = "Invalid destination in route {$i}";
                 continue;
             }
             $device = $route['interface'] ?? $route['device'] ?? '';
-            if ($device !== '' && !$this->validInterfaceName($device)) {
+            if ($device !== '' && !self::validInterfaceName($device)) {
                 $errors[] = "Invalid interface in route {$i}";
             }
             if (isset($route['metric']) && (!is_int($route['metric']) || $route['metric'] < 0 || $route['metric'] > 4294967295)) {
@@ -267,7 +267,7 @@ class ConfigValidator
         if (array_key_exists('interfaces', $dns)) {
             $interfaces = $dns['interfaces'];
             if (!is_array($interfaces) || !array_is_list($interfaces)
-                || array_filter($interfaces, fn($name) => !$this->validInterfaceName($name))) {
+                || array_filter($interfaces, fn($name) => !self::validInterfaceName($name))) {
                 $errors[] = 'Invalid DNS interface list';
             }
         }

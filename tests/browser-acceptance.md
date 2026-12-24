@@ -3,7 +3,19 @@
 **2026-12-24 · All five browser findings passed retest** on test-signed
 4.0.202 with Linux 7.4.0 and Alpine 3.23.8. These were private QEMU builds.
 
-## Retest results
+## Router service access and DNS forwarding
+
+On 2026-12-24 the automated Chrome checks passed on private full build
+4.0.209. At 390 × 844 the DNS form rejected enabling forwarding without
+a trusted interface. A valid draft retained the chosen interface and both
+IPv4 and IPv6 upstream addresses. From Firewall, the browser added a UDP
+service permission, edited the client address and deleted the last entry.
+The populated table fit the mobile page and the editor kept Firewall active.
+Discarding the shared draft restored the disabled DNS setting. The separate
+[three-VM checks](release-blockers.md#three-vm-network-checks) exercise Apply
+and the resulting traffic.
+
+## Retest results for 4.0.202
 
 The [optional Chromium checks](release-blockers.md#optional-chromium-checks)
 passed on the full and reduced images. The reduced image showed 11 sidebar
@@ -100,6 +112,7 @@ on the five findings above.
 
 The runs covered one browser engine with emulated phone viewports.
 Repeat on physical devices and other supported browsers.
-Keep the [installed-system checks](release-blockers.md#manual-p1-checks-on-installed-guests)
-for actual DHCP leases, packet forwarding, peer traffic, load balancing and
-certificate replacement.
+The [three-VM checks](release-blockers.md#three-vm-network-checks) cover
+DHCP leases, packet forwarding, VPN traffic, load balancing and certificate
+replacement. Keep the [manual checks](release-blockers.md#manual-p1-checks-on-installed-guests)
+for additional installed-system workflows.

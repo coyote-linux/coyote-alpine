@@ -6,6 +6,7 @@ use Coyote\Firewall\NftNatService;
 use Coyote\System\Subsystem\NetworkSubsystem;
 use Coyote\WebAdmin\Controller\NatController;
 use Coyote\WebAdmin\Controller\NetworkController;
+use Coyote\WebAdmin\Controller\ServiceAccessController;
 use Coyote\WebAdmin\Service\ConfigService;
 use PHPUnit\Framework\TestCase;
 
@@ -13,7 +14,7 @@ if (!defined('COYOTE_WEBADMIN_ROOT')) {
     define('COYOTE_WEBADMIN_ROOT', __DIR__ . '/../../rootfs/opt/coyote/webadmin');
 }
 foreach (['Service/ConfigService', 'Service/ApplyService', 'Controller/BaseController',
-    'Controller/NetworkController', 'Controller/NatController'] as $source) {
+    'Controller/NetworkController', 'Controller/NatController', 'Controller/ServiceAccessController'] as $source) {
     require_once COYOTE_WEBADMIN_ROOT . "/src/{$source}.php";
 }
 
@@ -158,5 +159,113 @@ class NetworkEditorsTest extends TestCase
         $nat->loadConfig($this->service->getWorkingConfig()->get('firewall'));
         self::assertSame([], $nat->getForwardAclRules());
         self::assertSame([], $nat->getPortForwardRules());
+    }
+
+    public function testDnsTrustAndResolversAreExplicitDraftSettings(): void
+    {
+        $base = $this->service->getRunningConfig();
+        $base->set('network.interfaces.0.vlans', [20]);
+        $base->set('network.interfaces.1', ['name' => 'eth1', 'type' => 'disabled']);
+        $base->set('services.dns', ['enabled' => true, 'allow_all' => true, 'forwarders' => []]);
+        $this->service->setRunning($base->toArray());
+        $editor = new ServiceEditor();
+        $editor->dns();
+        self::assertStringContainsString('value="eth0.20"', $editor->html);
+        self::assertStringNotContainsString('value="eth1"', $editor->html);
+        self::assertStringContainsString('allows all interfaces', $editor->html);
+        $valid = ['enabled' => '1', 'interfaces' => ['eth0', 'eth0.20'],
+            'forwarders' => "192.0.2.2, 2001:db8::2\r\n192.0.2.2", 'revision' => $editor->revision];
+        foreach ([['enabled' => 'yes'], ['interfaces' => []], ['interfaces' => 'eth0'], ['interfaces' => [['eth0']]],
+            ['interfaces' => ['eth1']], ['interfaces' => ['eth0.42']], ['forwarders' => []],
+            ['forwarders' => "192.0.2.2\nport=53"], ['revision' => null]] as $invalid) {
+            $editor->form = $invalid + $valid;
+            $editor->saveDns();
+            self::assertSame('error', $editor->status);
+            self::assertFalse($this->service->hasUncommittedChanges());
+        }
+        $editor->form = $valid;
+        $editor->saveDns();
+        self::assertSame('success', $editor->status);
+        $draft = $this->service->getWorkingConfig();
+        self::assertSame(['192.0.2.2', '2001:db8::2'], $draft->get('services.dns.forwarders'));
+        self::assertSame(['eth0', 'eth0.20'], $draft->get('services.dns.interfaces'));
+        self::assertFalse($draft->get('services.dns.allow_all'));
+        $editor->dns();
+        $editor->form = ['enabled' => '0', 'forwarders' => '', 'revision' => $editor->revision];
+        $editor->saveDns();
+        self::assertSame('success', $editor->status);
+        $draft = $this->service->getWorkingConfig();
+        self::assertSame([], $draft->get('services.dns.forwarders'));
+        self::assertFalse($draft->get('services.dns.enabled'));
+        self::assertSame($base->toArray(), $this->service->getRunningConfig()->toArray());
+    }
+
+    public function testRouterGrantsPreserveOtherRulesAndRejectStaleUpdates(): void
+    {
+        $other = [['chain' => 'forward', 'action' => 'drop'], ['chain' => 'input', 'action' => 'drop']];
+        $base = $this->service->getRunningConfig()->set('firewall.rules', $other)->set('services.ssh.port', 2222);
+        $this->service->setRunning($base->toArray());
+        $editor = new ServiceEditor();
+        $editor->grants();
+        $valid = ['operation' => 'add', 'interface' => 'eth0', 'source' => '198.51.100.0/24',
+            'destination' => '192.0.2.1', 'protocol' => 'tcp', 'destination_port' => '8888', 'revision' => $editor->revision];
+        foreach ([['source' => 'any'], ['source' => '::1'], ['source' => '192.0.2.0/33'], ['source' => []],
+            ['destination' => 'any'], ['interface' => 'eth2'], ['protocol' => 'all'], ['destination_port' => 0],
+            ['destination_port' => '22-80'], ['destination_port' => '65536'], ['destination_port' => 2222],
+            ['destination_port' => '443'], ['destination_port' => 53], ['protocol' => 'udp', 'destination_port' => 67],
+            ['operation' => 'delete', 'index' => '1'], ['operation' => 'edit', 'index' => '0']] as $invalid) {
+            $editor->form = $invalid + $valid;
+            $editor->saveGrant();
+            self::assertSame('error', $editor->status);
+            self::assertFalse($this->service->hasUncommittedChanges());
+        }
+        $editor->form = ['chain' => 'forward', 'action' => 'drop', 'source_list' => 'extra'] + $valid;
+        $editor->saveGrant();
+        self::assertSame('success', $editor->status);
+        $draft = $this->service->getWorkingConfig();
+        $rule = $draft->get('firewall.rules.2');
+        self::assertSame('input', $rule['chain']);
+        self::assertSame('accept', $rule['action']);
+        self::assertArrayNotHasKey('source_list', $rule);
+        self::assertSame(8888, $rule['destination_port']);
+        $editor->grants(['index' => '2']);
+        self::assertStringContainsString('value="198.51.100.0/24"', $editor->html);
+        $delete = ['operation' => 'delete', 'index' => '2', 'revision' => $editor->revision];
+        $editor->form = ['revision' => $editor->revision] + $valid;
+        $editor->saveGrant();
+        self::assertSame('error', $editor->status, 'Duplicate grant');
+        $editor->form = ['operation' => 'edit', 'source' => '2001:db8::/64', 'destination' => '2001:db8::1',
+            'protocol' => 'udp'] + $delete + $valid;
+        $editor->saveGrant();
+        self::assertSame('success', $editor->status);
+        $editor->form = $delete;
+        $editor->saveGrant();
+        self::assertSame('error', $editor->status, 'Stale deletion');
+        self::assertSame('udp', $this->service->getWorkingConfig()->get('firewall.rules.2.protocol'));
+        $editor->grants();
+        $editor->form['revision'] = $editor->revision;
+        $editor->saveGrant();
+        self::assertSame('success', $editor->status);
+        self::assertSame($other, $this->service->getWorkingConfig()->get('firewall.rules'));
+        self::assertSame($base->toArray(), $this->service->getRunningConfig()->toArray());
+    }
+}
+
+class ServiceEditor extends ServiceAccessController
+{
+    public array $form = [];
+    public string $status = '';
+    public string $html = '';
+    public string $revision = '';
+    protected function getPostData(): array { return $this->form; }
+    protected function redirect(string $url): void {}
+    protected function flash(string $type, string $message): void { $this->status = $type; }
+    protected function render(string $template, array $data = []): void
+    {
+        extract($data);
+        ob_start();
+        include COYOTE_WEBADMIN_ROOT . "/templates/{$template}.php";
+        $this->html = ob_get_clean();
+        $this->revision = $data['revision'];
     }
 }

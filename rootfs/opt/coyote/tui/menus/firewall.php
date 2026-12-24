@@ -5,6 +5,8 @@
 
 use Coyote\Firewall\NftablesService;
 use Coyote\Config\ConfigManager;
+use Coyote\Config\ServiceAccess;
+use Coyote\System\ConsoleStatus;
 
 /**
  * Display the firewall menu.
@@ -16,6 +18,7 @@ function firewallMenu(): void
         'webadmin' => ['label' => 'Web Admin Hosts'],
         'ssh' => ['label' => 'SSH Access Hosts'],
         'rules' => ['label' => 'View Rules'],
+        'services' => ['label' => 'Router Service Access'],
     ];
 
     while (true) {
@@ -34,6 +37,9 @@ function firewallMenu(): void
                 break;
             case 'ssh':
                 editSshHosts();
+                break;
+            case 'services':
+                routerServiceMenu();
                 break;
             case 'rules':
                 viewFirewallRules();
@@ -508,4 +514,61 @@ function isValidCidr(string $input): bool
 
     // Plain IP address
     return filter_var($input, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+}
+
+/** Edit only scoped INPUT grants. Forwarding ACLs have a separate workflow. */
+function routerServiceMenu(): void
+{
+    while (true) {
+        $config = ConsoleStatus::running();
+        $original = $config->toArray();
+        $grants = ServiceAccess::grants($config);
+        $items = ['add' => ['label' => 'Add permission']];
+        foreach ($grants as $index => $grant) {
+            $items["grant-$index"] = ['label' => sprintf('%s  %s -> %s  %s/%d',
+                $grant['interface'], $grant['source'], $grant['destination'], $grant['protocol'], $grant['destination_port'])];
+        }
+        $title = 'Router Service Access (INPUT)';
+        if (count($grants) < count($config->get('firewall.rules', []))) {
+            $title .= "\nOther direct rules are not shown.";
+        }
+        $choice = showMenu($items, $title);
+        if ($choice === null) {
+            return;
+        }
+        if (!isset($items[$choice])) {
+            continue;
+        }
+        $index = null;
+        $action = 'add';
+        if ($choice !== 'add') {
+            $index = (int)substr($choice, 6);
+            $action = showMenu(['edit' => ['label' => 'Edit'], 'delete' => ['label' => 'Delete']], $items[$choice]['label']);
+            if (!$action) {
+                continue;
+            }
+        }
+        try {
+            if ($action === 'delete') {
+                ServiceAccess::removeGrant($config, $index);
+            } else {
+                $grant = $grants[$index] ?? [];
+                echo "Available interfaces: " . implode(', ', ServiceAccess::interfaces($config)) . "\n";
+                echo "A /0 source allows every address in that family. Use the smallest trusted network.\n";
+                ServiceAccess::saveGrant($config, $index, [
+                    'interface' => prompt('Incoming interface', $grant['interface'] ?? ''),
+                    'source' => prompt('Client IP or CIDR', $grant['source'] ?? ''),
+                    'destination' => prompt('Router IP', $grant['destination'] ?? ''),
+                    'protocol' => strtolower(prompt('Protocol (tcp/udp)', $grant['protocol'] ?? 'tcp')),
+                    'destination_port' => prompt('Listener port', (string)($grant['destination_port'] ?? '')),
+                ]);
+            }
+            if (confirm('Apply and save these changes?')) {
+                applyConsoleConfig($config, $original);
+            }
+        } catch (InvalidArgumentException $e) {
+            showError($e->getMessage());
+        }
+        waitForEnter();
+    }
 }

@@ -112,6 +112,7 @@ help:
 	@echo "  installer           - Build USB installer image"
 	@echo "  iso                 - Build ISO installer image (for CD/VM boot)"
 	@echo "  test-release        - Run required suites on the signed build without rebuilding"
+	@echo "  test-network        - Run isolated LAN/router/WAN tests on the candidate ISO"
 	@echo "  test-qemu           - Exercise installed disks (requires BASELINE_ISO)"
 	@echo "  release-gate        - Require both suites and QEMU (requires BASELINE_ISO)"
 	@echo "  rebuild-firmware    - Force rebuild firmware (preserves rootfs)"
@@ -342,8 +343,8 @@ rebuild-initramfs-installer:
 	$(MAKE) initramfs-installer
 
 # Development helpers
-.PHONY: test-release test-qemu release-gate
-test-release test-qemu release-gate:
+.PHONY: test-release test-qemu test-network release-gate
+test-release test-qemu test-network release-gate:
 	@../tests/release-gate.sh "$@" "$(VERSION)"
 
 .PHONY: test-boot lint shell

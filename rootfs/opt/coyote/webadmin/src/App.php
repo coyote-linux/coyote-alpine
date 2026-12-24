@@ -175,6 +175,10 @@ class App
         $this->router->post('/firewall/address-list/{name}/delete', [Controller\FirewallController::class, 'deleteAddressList']);
 
         // Firewall Access Controls (Web Admin and SSH hosts)
+        $this->router->get('/firewall/services', [Controller\ServiceAccessController::class, 'grants']);
+        $this->router->get('/firewall/services/{index}', [Controller\ServiceAccessController::class, 'grants']);
+        $this->router->post('/firewall/services', [Controller\ServiceAccessController::class, 'saveGrant']);
+
         $this->router->get('/firewall/access', [Controller\FirewallController::class, 'accessControls']);
         $this->router->post('/firewall/access/webadmin/add', [Controller\FirewallController::class, 'addWebAdminHost']);
         $this->router->post('/firewall/access/webadmin/{index}/delete', [Controller\FirewallController::class, 'deleteWebAdminHost']);
@@ -306,7 +310,10 @@ class App
         $this->router->post('/apply/discard', [Controller\ApplyController::class, 'discard']);
         $this->router->get('/apply/status', [Controller\ApplyController::class, 'status']);
 
-        // DHCP
+        // DNS forwarding and DHCP
+        $this->router->get('/dns', [Controller\ServiceAccessController::class, 'dns']);
+        $this->router->post('/dns', [Controller\ServiceAccessController::class, 'saveDns']);
+
         $this->router->get('/dhcp', [Controller\DhcpController::class, 'index']);
         $this->router->post('/dhcp', [Controller\DhcpController::class, 'save']);
         $this->router->get('/dhcp/reservations', [Controller\DhcpController::class, 'reservations']);

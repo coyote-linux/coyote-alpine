@@ -32,6 +32,13 @@ link_peer wan0 198.51.100 "$client"
 link_peer other0 203.0.113 "$client"
 link_peer lan0 192.0.2 "$backend"
 nsenter -t "$client" -n ip addr add 198.51.100.3/24 dev pwan0
+ip addr add 198.51.100.11/24 dev wan0
+for host in 1 11; do
+    ip addr add "2001:db8:1::$host/64" dev wan0 nodad
+done
+for host in 2 3; do
+    nsenter -t "$client" -n ip addr add "2001:db8:1::$host/64" dev pwan0 nodad
+done
 nsenter -t "$client" -n ip route add default via 198.51.100.1
 nsenter -t "$backend" -n ip route add default via 192.0.2.1
 
@@ -58,6 +65,26 @@ pids+=("$!")
 for i in {1..100}; do test -e "$tmp/ready" && break; sleep 0.02; done
 test -e "$tmp/ready"
 
+# Listen on both local addresses and ports so a missing listener cannot
+# accidentally pass a negative INPUT test.
+python3 - "$tmp/local-ready" <<'PY' &
+import pathlib, select, socket, sys
+servers = []
+for host in ('198.51.100.1', '198.51.100.11', '2001:db8:1::1', '2001:db8:1::11'):
+    for port in (1194, 1195):
+        server = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind((host, port))
+        servers.append(server)
+pathlib.Path(sys.argv[1]).touch()
+while True:
+    for server in select.select(servers, [], [])[0]:
+        data, addr = server.recvfrom(64)
+        server.sendto(data, addr)
+PY
+pids+=("$!")
+for i in {1..100}; do test -e "$tmp/local-ready" && break; sleep 0.02; done
+test -e "$tmp/local-ready"
+
 for state in enabled deleted; do
     STATE=$state php > "$tmp/rules" <<'PHP'
 <?php
@@ -71,6 +98,18 @@ if (getenv('STATE') === 'enabled') {
         'source' => ['198.51.100.2', '203.0.113.0/24'],
     ]];
 }
+$settings = new Coyote\Config\RunningConfig($config);
+foreach (['198.51.100.2/32' => '198.51.100.1', '2001:db8:1::2/128' => '2001:db8:1::1'] as $source => $destination) {
+    Coyote\Config\ServiceAccess::saveGrant($settings, null, [
+        'interface' => 'wan0', 'source' => $source, 'destination' => $destination,
+        'protocol' => 'udp', 'destination_port' => '1194',
+    ]);
+}
+if (getenv('STATE') === 'deleted') {
+    Coyote\Config\ServiceAccess::removeGrant($settings, 1);
+    Coyote\Config\ServiceAccess::removeGrant($settings, 0);
+}
+$config = $settings->toArray();
 $manager = new Coyote\Firewall\FirewallManager();
 $rules = (new ReflectionMethod($manager, 'buildRuleset'))->invoke($manager, $config);
 Coyote\System\ApplyPolicy::decode(json_encode(['nft-check', [], $rules]));
@@ -81,9 +120,9 @@ PHP
     nsenter -t "$client" -n python3 - "$state" <<'PY'
 import socket, sys
 
-def probe(source, dest, port, allowed):
-    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-        with socket.socket(type=kind) as sock:
+def probe(source, dest, port, allowed, kinds=(socket.SOCK_STREAM, socket.SOCK_DGRAM)):
+    for kind in kinds:
+        with socket.socket(socket.AF_INET6 if ':' in source else socket.AF_INET, kind) as sock:
             sock.settimeout(0.35)
             sock.bind((source, 0))
             try:
@@ -103,6 +142,14 @@ if enabled:
     probe('198.51.100.2', '192.0.2.2', 9080, False)     # direct access
     probe('198.51.100.2', '192.0.2.2', 8080, False)     # transit traffic
 print(f'TCP and UDP forwarding checks passed ({sys.argv[1]})')
+for prefix in ('198.51.100.', '2001:db8:1::'):
+    udp = (socket.SOCK_DGRAM,)
+    probe(prefix + '2', prefix + '1', 1194, enabled, udp)
+    if enabled:
+        probe(prefix + '3', prefix + '1', 1194, False, udp)
+        probe(prefix + '2', prefix + '11', 1194, False, udp)
+        probe(prefix + '2', prefix + '1', 1195, False, udp)
+print(f'IPv4 and IPv6 UDP router service checks passed ({sys.argv[1]})')
 PY
 done
 NET

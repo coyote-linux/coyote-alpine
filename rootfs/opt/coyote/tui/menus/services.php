@@ -4,6 +4,8 @@
  */
 
 use Coyote\Config\ConfigManager;
+use Coyote\Config\ServiceAccess;
+use Coyote\System\ConsoleStatus;
 use Coyote\System\Services;
 
 /**
@@ -42,13 +44,16 @@ function servicesMenu(): void
             $items[$name] = ['label' => "{$displayName}{$coreLabel} - {$status}"];
         }
 
+        $items['dns'] = ['label' => 'DNS Forwarding'];
         $choice = showMenu($items, 'Services Management');
 
         if ($choice === null) {
             return;
         }
 
-        if (isset($items[$choice])) {
+        if ($choice === 'dns') {
+            dnsForwardingMenu();
+        } elseif (isset($items[$choice])) {
             manageService($choice, $services, $relevantServices[$choice] ?? $choice);
         }
     }
@@ -154,4 +159,47 @@ function manageService(string $name, Services $services, string $displayName = '
     }
 
     waitForEnter();
+}
+
+function dnsForwardingMenu(): void
+{
+    while (true) {
+        $config = ConsoleStatus::running();
+        $original = $config->toArray();
+        $dns = $config->get('services.dns', []);
+        $enabled = $dns['enabled'] ?? false;
+        $trusted = implode(', ', $dns['interfaces'] ?? []);
+        $upstream = implode(', ', $dns['forwarders'] ?? []);
+        $access = ($dns['allow_all'] ?? false) ? 'ALL (saving replaces unrestricted access)' : ($trusted ?: 'none');
+        $items = ['edit' => ['label' => $enabled ? 'Edit forwarding' : 'Enable forwarding']];
+        if ($enabled) {
+            $items['disable'] = ['label' => 'Disable forwarding'];
+        }
+        $choice = showMenu($items, 'DNS Forwarding - ' . ($enabled ? 'enabled' : 'disabled')
+            . "\nTrusted interfaces: $access\nUpstream: " . ($upstream ?: 'system resolvers'));
+        if ($choice === null) {
+            return;
+        }
+        if (!isset($items[$choice])) {
+            continue;
+        }
+        $available = ServiceAccess::interfaces($config);
+        $interfaces = array_values(array_intersect($dns['interfaces'] ?? [], $available));
+        if ($choice === 'edit') {
+            echo "Available interfaces: " . implode(', ', $available) . "\n";
+            echo "Only trust private networks. Separate multiple entries with commas.\n";
+            $names = prompt('Trusted interfaces', implode(', ', $interfaces));
+            $interfaces = preg_split('/[,\s]+/', $names, -1, PREG_SPLIT_NO_EMPTY);
+            $upstream = prompt('Upstream IPs (- for system resolvers)', $upstream);
+        }
+        try {
+            ServiceAccess::setDns($config, $choice === 'edit', $interfaces, $upstream === '-' ? '' : $upstream);
+            if (confirm('Apply and save these changes?')) {
+                applyConsoleConfig($config, $original);
+            }
+        } catch (InvalidArgumentException $e) {
+            showError($e->getMessage());
+        }
+        waitForEnter();
+    }
 }
