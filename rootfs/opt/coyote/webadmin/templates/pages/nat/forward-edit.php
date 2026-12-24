@@ -3,6 +3,12 @@ $pageTitle = $isNew ? 'Add Port Forward' : 'Edit Port Forward';
 $page = 'nat';
 $forward = $forward ?? [];
 $interfaces = $interfaces ?? [];
+$forward['protocol'] = strtolower($forward['protocol'] ?? 'tcp');
+$selected = $forward['interface'] ?? $forward['in_interface'] ?? '';
+if ($selected !== '' && !in_array($selected, $interfaces, true)) {
+    $interfaces[] = $selected;
+}
+$sources = $forward['source'] ?? $forward['allowed_sources'] ?? '';
 $id = $id ?? 'new';
 ?>
 
@@ -37,9 +43,9 @@ $id = $id ?? 'new';
                 <div class="form-group">
                     <label for="external_port">External Port</label>
                     <input type="number" id="external_port" name="external_port"
-                           value="<?= htmlspecialchars($forward['external_port'] ?? '') ?>"
+                           value="<?= htmlspecialchars($forward['external_port'] ?? $forward['port'] ?? '') ?>"
                            min="1" max="65535" required style="width: 150px;">
-                    <small class="text-muted">Port that external clients connect to (1-65535)</small>
+                    <small class="text-muted">Port on a local IPv4 address of this firewall (1-65535)</small>
                 </div>
 
                 <div class="form-group">
@@ -52,9 +58,9 @@ $id = $id ?? 'new';
             </div>
 
             <div class="form-group">
-                <label for="internal_ip">Internal IP Address</label>
+                <label for="internal_ip">Internal IPv4 Address</label>
                 <input type="text" id="internal_ip" name="internal_ip"
-                       value="<?= htmlspecialchars($forward['internal_ip'] ?? '') ?>"
+                       value="<?= htmlspecialchars($forward['internal_ip'] ?? $forward['destination'] ?? '') ?>"
                        placeholder="192.168.1.100" required style="width: 200px;">
                 <small class="text-muted">IP address of the internal server that will receive connections</small>
             </div>
@@ -68,9 +74,9 @@ $id = $id ?? 'new';
                     <select id="interface" name="interface" style="width: 200px;">
                         <option value="">Any Interface</option>
                         <?php foreach ($interfaces as $iface): ?>
-                            <?php if ($iface === 'lo') continue; ?>
+                            <?php if ($iface === 'lo' && $selected !== 'lo') continue; ?>
                             <option value="<?= htmlspecialchars($iface) ?>"
-                                <?= ($forward['interface'] ?? '') === $iface ? 'selected' : '' ?>>
+                                <?= $selected === $iface ? 'selected' : '' ?>>
                                 <?= htmlspecialchars($iface) ?>
                             </option>
                         <?php endforeach; ?>
@@ -81,15 +87,15 @@ $id = $id ?? 'new';
                 <div class="form-group">
                     <label for="source">Source Restriction</label>
                     <input type="text" id="source" name="source"
-                           value="<?= htmlspecialchars($forward['source'] ?? '') ?>"
+                           value="<?= htmlspecialchars(is_array($sources) ? implode(', ', $sources) : $sources) ?>"
                            placeholder="0.0.0.0/0" style="width: 200px;">
-                    <small class="text-muted">Only allow connections from this IP/network (CIDR notation). Leave blank for any source.</small>
+                    <small class="text-muted">Enter IPv4 addresses or CIDR networks separated by commas. Leave blank for any source.</small>
                 </div>
 
                 <div class="form-group">
                     <label for="comment">Comment</label>
                     <input type="text" id="comment" name="comment"
-                           value="<?= htmlspecialchars($forward['comment'] ?? '') ?>"
+                           value="<?= htmlspecialchars($forward['comment'] ?? $forward['description'] ?? '') ?>"
                            placeholder="Web server" style="width: 300px;">
                     <small class="text-muted">Optional description of this port forward</small>
                 </div>
@@ -101,7 +107,7 @@ $id = $id ?? 'new';
             </div>
 
             <p class="text-muted" style="margin-top: 1rem;">
-                Changes are saved but not applied until you click "Apply Configuration" on the System page.
+                Save updates the shared draft. Choose Apply Configuration to activate it before rebooting.
             </p>
         </form>
     </div>

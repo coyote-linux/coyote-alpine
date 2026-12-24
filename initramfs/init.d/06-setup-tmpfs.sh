@@ -13,6 +13,7 @@ mount -t tmpfs -o mode=1777,size=64m tmpfs "${NEWROOT}/tmp"
 mount -t tmpfs -o mode=755,size=1g tmpfs "${NEWROOT}/var"
 
 # Create essential /var directories
+mkdir -p "$NEWROOT/var/empty"
 mkdir -p "${NEWROOT}/var/log"
 mkdir -p "${NEWROOT}/var/run"
 mkdir -p "${NEWROOT}/var/lock"

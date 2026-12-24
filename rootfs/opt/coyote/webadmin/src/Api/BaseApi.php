@@ -45,47 +45,27 @@ abstract class BaseApi
         $this->json(array_merge(['success' => true, 'message' => $message], $data));
     }
 
-    /**
-     * Get JSON request body.
-     *
-     * @return array Parsed JSON data
-     */
-    protected function getJsonBody(): array
+    /** Decode objects separately from arrays, including empty lists and numeric keys. */
+    protected function getJsonBody(bool $optional = false): ?array
     {
-        $json = file_get_contents('php://input');
-        return json_decode($json, true) ?? [];
-    }
-
-    /**
-     * Get a value from the request body.
-     *
-     * @param string $key Key name
-     * @param mixed $default Default value
-     * @return mixed Value or default
-     */
-    protected function input(string $key, $default = null)
-    {
-        $data = $this->getJsonBody();
-        return $data[$key] ?? $default;
-    }
-
-    /**
-     * Validate required fields in request.
-     *
-     * @param array $required List of required field names
-     * @return array|null Validation errors or null if valid
-     */
-    protected function validateRequired(array $required): ?array
-    {
-        $data = $this->getJsonBody();
-        $errors = [];
-
-        foreach ($required as $field) {
-            if (!isset($data[$field]) || $data[$field] === '') {
-                $errors[] = "Field '{$field}' is required";
-            }
+        $body = file_get_contents('php://input', false, null, 0, 4097);
+        if ($optional && $body === '' && empty($_SERVER['CONTENT_LENGTH'])) {
+            return [];
         }
-
-        return empty($errors) ? null : $errors;
+        $type = explode(';', $_SERVER['CONTENT_TYPE'] ?? '', 2)[0];
+        if (strtolower(trim($type)) !== 'application/json') {
+            $this->error('Expected application/json', 415);
+            return null;
+        }
+        if ($body === false || strlen($body) > 4096) {
+            $this->error('Invalid request size', 413);
+            return null;
+        }
+        $object = json_decode($body, false, 6);
+        if (!$object instanceof \stdClass) {
+            $this->error('Expected a JSON object');
+            return null;
+        }
+        return (array)$object;
     }
 }

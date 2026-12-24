@@ -30,7 +30,7 @@ class RootPasswordManager
 
     public static function isValidHash(string $hash): bool
     {
-        return preg_match('/^\$6\$(rounds=[1-9][0-9]*\$)?[A-Za-z0-9.\/]{1,16}\$[A-Za-z0-9.\/]{43,128}$/', $hash) === 1;
+        return preg_match('/^\$6\$(rounds=[1-9][0-9]*\$)?[A-Za-z0-9.\/]{1,16}\$[A-Za-z0-9.\/]{86}$/D', $hash) === 1;
     }
 
     public static function applyHashToShadow(string $hash, string $shadowFile = self::SHADOW_FILE): bool
@@ -39,18 +39,18 @@ class RootPasswordManager
             return false;
         }
 
-        if ($shadowFile === self::SHADOW_FILE && function_exists('posix_getuid') && posix_getuid() !== 0) {
-            $executor = new PrivilegedExecutor();
-            $result = $executor->setRootPasswordHash($hash);
-            return $result['success'];
-        }
-
         return self::applyHashDirect($hash, $shadowFile);
+    }
+
+    public static function lockPassword(): bool
+    {
+        return self::applyHashDirect('!', self::SHADOW_FILE);
     }
 
     private static function applyHashDirect(string $hash, string $shadowFile): bool
     {
-        if (!is_file($shadowFile) || !is_readable($shadowFile) || !is_writable($shadowFile)) {
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0
+            || !is_file($shadowFile) || !is_readable($shadowFile) || !is_writable($shadowFile)) {
             return false;
         }
 
@@ -65,6 +65,9 @@ class RootPasswordManager
             if (($parts[0] ?? '') === 'root') {
                 if (count($parts) < 2) {
                     return false;
+                }
+                if ($parts[1] === $hash) {
+                    return true;
                 }
                 $parts[1] = $hash;
                 $line = implode(':', $parts);
@@ -89,7 +92,7 @@ class RootPasswordManager
         $owner = fileowner($shadowFile);
         $group = filegroup($shadowFile);
 
-        if (file_put_contents($tmpFile, $contents, LOCK_EX) === false) {
+        if (file_put_contents($tmpFile, $contents, LOCK_EX) !== strlen($contents)) {
             @unlink($tmpFile);
             return false;
         }

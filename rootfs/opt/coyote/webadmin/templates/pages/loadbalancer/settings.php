@@ -60,7 +60,7 @@ $stats = $stats ?? [];
             <div class="form-group-inline">
                 <label>
                     <input type="checkbox" name="stats_enabled" value="1" <?= ($stats['enabled'] ?? true) ? 'checked' : '' ?>>
-                    Enable HAProxy stats page
+                    Enable HAProxy stats page on 127.0.0.1 only
                 </label>
             </div>
 

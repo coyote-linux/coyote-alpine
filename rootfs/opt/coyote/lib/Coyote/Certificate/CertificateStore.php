@@ -31,21 +31,36 @@ class CertificateStore
 
     public function initialize(): bool
     {
-        if (is_dir(self::STORE_PATH) && file_exists(self::INDEX_FILE)) {
+        if (is_link(self::STORE_PATH) || is_link(self::INDEX_FILE)) {
+            return false;
+        }
+        if (is_file(self::INDEX_FILE) && (fileperms(self::STORE_PATH) & 0077) === 0) {
+            // Another session may have updated the index before we acquired the lock.
+            $this->index = $this->loadIndex();
             return true;
         }
 
-        $this->remountConfig(true);
-        $result = $this->executor->initCertStore();
-        $this->remountConfig(false);
-
-        if (!$result['success']) {
+        if (!$this->remountConfig(true)) {
             return false;
         }
-
-        $this->index = $this->loadIndex();
-
-        return true;
+        try {
+            if (!$this->executor->initCertStore()['success']) {
+                return false;
+            }
+            foreach (self::VALID_TYPES as $type) {
+                $dir = self::STORE_PATH . '/' . $type;
+                if (is_link($dir) || (!is_dir($dir) && !mkdir($dir, 0700))) {
+                    return false;
+                }
+            }
+            if (!file_exists(self::INDEX_FILE) && !$this->saveIndex()) {
+                return false;
+            }
+            $this->index = $this->loadIndex();
+        } finally {
+            $readOnly = $this->remountConfig(false);
+        }
+        return $readOnly;
     }
 
     public function store(string $type, string $name, string $pemContent, array $metadata = []): string|false
@@ -54,10 +69,8 @@ class CertificateStore
             return false;
         }
 
-        if (!is_dir(self::STORE_PATH) || !file_exists(self::INDEX_FILE)) {
-            if (!$this->initialize()) {
-                return false;
-            }
+        if (!$this->initialize()) {
+            return false;
         }
 
         $id = $this->generateId();
@@ -68,6 +81,9 @@ class CertificateStore
         $subdir = $this->getSubdir($type);
         $filename = $id . '.pem';
         $path = self::STORE_PATH . '/' . $subdir . '/' . $filename;
+        if (is_link(dirname($path))) {
+            return false;
+        }
         $timestamp = time();
 
         $entry = [
@@ -89,11 +105,16 @@ class CertificateStore
         $remountedReadOnly = false;
 
         try {
-            if (file_put_contents($path, $pemContent) === false) {
+            $file = fopen($path, 'xb');
+            if (!$file) {
                 return false;
             }
-
-            chmod($path, 0600);
+            $written = chmod($path, 0600) && fwrite($file, $pemContent) === strlen($pemContent) && fsync($file);
+            fclose($file);
+            if (!$written) {
+                unlink($path);
+                return false;
+            }
 
             $this->index[$id] = $entry;
 
@@ -215,20 +236,18 @@ class CertificateStore
 
         $entry = $this->index[$id];
 
-        if (isset($entry['path']) && is_string($entry['path'])) {
-            return $entry['path'];
-        }
-
-        if (!isset($entry['type']) || !is_string($entry['type'])) {
+        if (!in_array($entry['type'] ?? null, self::VALID_TYPES, true)) {
             return null;
         }
 
         $filename = $entry['filename'] ?? ($id . '.pem');
-        if (!is_string($filename)) {
+        if (!is_string($filename) || !preg_match('/\A[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.pem\z/', $filename)) {
             return null;
         }
 
-        return self::STORE_PATH . '/' . $this->getSubdir($entry['type']) . '/' . $filename;
+        // The index is web-owned. Never trust an absolute path from metadata.
+        $path = self::STORE_PATH . '/' . $this->getSubdir($entry['type']) . '/' . $filename;
+        return realpath($path) === $path ? $path : null;
     }
 
     public function updateMetadata(string $id, array $metadata): bool
@@ -263,7 +282,7 @@ class CertificateStore
 
     private function loadIndex(): array
     {
-        if (!file_exists(self::INDEX_FILE)) {
+        if (is_link(self::STORE_PATH) || is_link(self::INDEX_FILE) || !is_file(self::INDEX_FILE)) {
             return [];
         }
 
@@ -306,18 +325,13 @@ class CertificateStore
             return false;
         }
 
-        $tempFile = self::INDEX_FILE . '.tmp';
+        $tempFile = self::INDEX_FILE . '.' . bin2hex(random_bytes(12));
 
-        if (file_put_contents($tempFile, $json) === false) {
-            return false;
-        }
-
-        if (!rename($tempFile, self::INDEX_FILE)) {
+        if (file_put_contents($tempFile, $json) !== strlen($json)
+            || !chmod($tempFile, 0600) || !rename($tempFile, self::INDEX_FILE)) {
             @unlink($tempFile);
             return false;
         }
-
-        chmod(self::INDEX_FILE, 0644);
 
         return true;
     }

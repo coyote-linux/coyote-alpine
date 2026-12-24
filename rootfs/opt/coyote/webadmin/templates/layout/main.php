@@ -20,10 +20,10 @@
             <li><a href="/network" class="<?= ($page ?? '') === 'network' ? 'active' : '' ?>">Network</a></li>
             <li><a href="/firewall" class="<?= ($page ?? '') === 'firewall' ? 'active' : '' ?>">Firewall</a></li>
             <li><a href="/nat" class="<?= ($page ?? '') === 'nat' ? 'active' : '' ?>">NAT</a></li>
-            <?php if (($features['vpn'] ?? true)): ?>
+            <?php if (($features['vpn'] ?? false)): ?>
             <li><a href="/vpn" class="<?= ($page ?? '') === 'vpn' ? 'active' : '' ?>">VPN</a></li>
             <?php endif; ?>
-            <?php if (($features['loadbalancer'] ?? true)): ?>
+            <?php if (($features['loadbalancer'] ?? false)): ?>
             <li><a href="/loadbalancer" class="<?= ($page ?? '') === 'loadbalancer' ? 'active' : '' ?>">Load Balancer</a></li>
             <?php endif; ?>
             <li><a href="/services" class="<?= ($page ?? '') === 'services' ? 'active' : '' ?>">Services</a></li>

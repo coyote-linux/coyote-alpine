@@ -1,23 +1,19 @@
 # Coyote Linux 4
 
-Coyote Linux is an immutable, firmware-based edge firewall and networking appliance distribution built on Alpine Linux 3.23.4. It features a read-only squashfs root filesystem, safe configuration rollback, and Ed25519 firmware signature verification.
+Coyote Linux 4 is an x86_64 edge firewall and networking appliance built on Alpine Linux 3.23. It boots from read-only SquashFS firmware and keeps saved configuration on a separate partition.
 
-This repository contains the complete system: base OS, initramfs, installer, web admin, firewall, load balancer, and all PHP libraries.
+Start with the [administrator guide](docs/administration.md) for first access, configuration changes, recovery and troubleshooting. The [release checklist](tests/release-blockers.md) records the tested profiles and qualification limits.
 
 ## Features
 
-- **Immutable Design**: Read-only squashfs firmware with tmpfs overlays
-- **Safe Updates**: Atomic firmware updates with automatic rollback
-- **Signature Verification**: Ed25519 cryptographic firmware signing
-- **Web Administration**: PHP-based management interface served by lighttpd
-- **Edge Firewall**: nftables-based firewall with ACLs, NAT, port forwarding, and address lists
-- **VPN**: StrongSwan IPSec, OpenVPN, and WireGuard
-- **Load Balancer**: HAProxy with frontend/backend management
-- **DHCP Server**: dnsmasq-based with static reservations
-- **Services**: NTP, remote syslog, MRTG monitoring, SNMP, SSH (Dropbear)
-- **Certificate Management**: Upload, ACME/Let's Encrypt, and web admin SSL assignment
-- **Minimal Footprint**: ~56MB compressed firmware image in current release builds
-- **No Root Required**: Build system operates entirely without root privileges
+- **Firmware updates** use Ed25519 signatures and a trial boot. An unconfirmed trial is rolled back on the next normal boot that reaches recovery logic.
+- **Management** includes a local console, command-line tools and HTTPS WebAdmin served by lighttpd and PHP. Connectivity changes have a timed confirmation step.
+- **Firewall** uses nftables for ACLs, NAT, port forwarding and address lists.
+- **Optional VPN components** include strongSwan IPsec, OpenVPN and WireGuard.
+- **Optional load balancing** uses HAProxy frontends, backends and loopback statistics.
+- **DHCPv4** uses dnsmasq and supports static reservations.
+- **Services** include NTP, UDP remote syslog, MRTG monitoring and SSH (Dropbear).
+- **Certificate management** supports manual upload, validation and WebAdmin TLS replacement.
 
 ## Directory Structure
 
@@ -35,8 +31,8 @@ coyote-alpine/
 │   ├── sign-firmware.sh        # Firmware signing script
 │   ├── verify-firmware.sh      # Signature verification test
 │   ├── apk-packages.txt        # Required Alpine packages
-│   ├── .local-config.example   # Local config template
-│   └── output/                 # Build artifacts (gitignored)
+│   └── .local-config.example   # Local config template
+├── output/                     # Build artifacts (gitignored)
 │
 ├── initramfs/                  # System boot initramfs
 │   ├── init                    # PID 1 init script
@@ -76,7 +72,7 @@ coyote-alpine/
 │       ├── defaults/           # Default configuration (system.json)
 │       ├── lib/                # PHP libraries (PSR-4)
 │       │   └── Coyote/
-│       │       ├── Certificate/    # Certificate store and ACME
+│       │       ├── Certificate/    # Certificate store and TLS installation
 │       │       ├── Config/         # Configuration management
 │       │       ├── Firewall/       # Firewall rules and ACLs
 │       │       ├── LoadBalancer/   # HAProxy management
@@ -90,6 +86,7 @@ coyote-alpine/
 │           └── templates/      # PHP page templates
 │
 ├── config/                     # Config partition layout docs
+├── docs/                       # Administrator guide and design history
 └── tests/                      # Unit and integration tests
 ```
 
@@ -98,13 +95,13 @@ coyote-alpine/
 ### Fedora
 
 ```bash
-sudo dnf install mtools syslinux parted squashfs-tools xorriso openssl
+sudo dnf install mtools syslinux parted squashfs-tools xorriso openssl kmod bubblewrap curl patch xz
 ```
 
 ### Debian/Ubuntu
 
 ```bash
-sudo apt install mtools syslinux syslinux-common parted squashfs-tools xorriso openssl
+sudo apt install mtools syslinux syslinux-common parted squashfs-tools xorriso openssl kmod bubblewrap curl patch xz-utils
 ```
 
 ### Required Tools
@@ -117,10 +114,26 @@ sudo apt install mtools syslinux syslinux-common parted squashfs-tools xorriso o
 | `squashfs-tools` | Creating squashfs firmware images |
 | `xorriso` | ISO image creation |
 | `openssl` | Ed25519 signature verification |
+| `kmod` | Rebuilding module indexes with `depmod` after trimming the firmware |
+| `bubblewrap`, `curl`, `patch`, `xz` | Building the corrected lighttpd OpenSSL module on affected Alpine packages |
+
+### WebAdmin TLS module
+
+Alpine's `lighttpd-1.4.85-r0` mistakes patched OpenSSL 3.5 releases for
+end-of-life versions. With that package and OpenSSL 3.5, the rootfs builder
+rebuilds only `mod_openssl.so` with a [version check correction](build/lighttpd/openssl-3.5.patch).
+It uses a temporary Alpine toolchain from the configured mirror. The build
+host needs working user namespaces for `bwrap`. Other lighttpd package
+revisions use the module supplied by Alpine.
+
+For offline builds, put the [upstream source archive](https://download.lighttpd.net/lighttpd/releases-1.4.x/lighttpd-1.4.85.tar.xz)
+in `.cache/lighttpd-1.4.85.tar.xz` and mirror the build dependencies listed
+in [build-module.sh](build/lighttpd/build-module.sh). The builder verifies
+the SHA-512 checksum on both downloaded and cached sources.
 
 ## Building
 
-All build commands must be run from the `build/` directory:
+Run build commands in `build/`. Before building firmware, configure the [signing key and trusted public keys](#build-time-signing). For a matching pair of images, run `make iso installer` in one invocation.
 
 ```bash
 cd build
@@ -144,32 +157,59 @@ make clean             # Remove build outputs
 make distclean         # Remove outputs and cached downloads
 ```
 
-The build process does not require root privileges. Images are created using `mtools` for FAT manipulation and `apk --usermode` for package installation.
+Image creation uses `mtools` for FAT manipulation and `apk --usermode` for package installation. Writing a USB image to a physical device requires access to that device.
 
 ### Build Configuration
 
-Run `make menuconfig` to configure optional features before building:
+Use `make menuconfig` to select the build options.
 
-- Kernel type (custom Linux 7.0.3 or Alpine LTS)
-- Development mode
-- Optional components: IPSec VPN, OpenVPN, WireGuard, Load Balancer
+- Kernel type (custom Linux kernel or Alpine LTS)
+- Development mode, firmware size limit and boot partition size
+- Optional .NET runtime, IPsec, OpenVPN, WireGuard and HAProxy
 
-Feature selections are saved to `build/.config` and embedded into the firmware as `/etc/coyote/features.json`. The web admin automatically hides UI for disabled features.
+The menu saves `build/.config`. The image records the build settings in `/etc/coyote/build-config` and the four VPN and load balancer switches in `/etc/coyote/features.json`. WebAdmin and the console require both an enabled switch and the component's executables. Without them, management menus omit that component and its WebAdmin pages and actions return HTTP 404 to signed-in administrators. To add a missing component, install firmware built with it enabled.
 
 ### Custom Kernel
 
-The default build uses the project custom Linux 7.0.3 kernel. Build it with:
+The default build uses a project custom Linux kernel. Build it with:
 
 ```bash
 cd build
 make kernel
 ```
 
+The kernel version is defined by `DEFAULT_KERNEL_VERSION` in exactly one place,
+`build/kernel-version.conf`.
+
+That file is both make-includable and shell-sourceable, so the Makefile and every
+kernel-aware build script (`mkrootfs.sh`, `mkinitramfs.sh`, `mkinitramfs-installer.sh`,
+`kernel/build-kernel.sh`) read the same value. Change it there and rebuild with
+`make kernel`; do not hardcode a version anywhere else. A `KERNEL_VERSION` environment
+variable overrides it for one-off builds (`make iso KERNEL_VERSION=7.1.5`), and
+`build-kernel.sh` also accepts the version as its first argument.
+
+Run `make show-config` to print the version currently in effect.
+
+The maintained configuration is `kernel/configs/coyote-x86_64.defconfig`. When
+upgrading, regenerate it with the new kernel's `olddefconfig` and review the
+changes with `scripts/diffconfig`; do not replace it with an upstream default
+configuration. The build checks the resolved configuration for required boot,
+firewall, routing, and VPN features before compiling. Configuration or build-script
+changes invalidate cached kernel/module archives; `FORCE_REBUILD=1 make kernel`
+also forces a rebuild.
+
+Run the host-only kernel build regression tests with `sh tests/kernel-build-test.sh`
+from the repository root (no kernel compilation or network access required).
+
 Custom kernel packaging is intentionally exact-versioned to prevent stale boot media:
 
-- Kernel archive: `kernel/output/kernel-7.0.3.tar.gz`
-- Modules archive: `kernel/output/modules-7.0.3.tar.gz`
+- Kernel archive: `kernel/output/kernel-<version>.tar.gz`
+- Modules archive: `kernel/output/modules-<version>.tar.gz`
 - Runtime marker: `output/.kernel-version` records the kernel type and version used for generated boot artifacts
+
+Use kernel.org's source version for the pin and archive names. For an initial
+`X.Y` release, the kernel reports `X.Y.0` and installs modules under
+`/lib/modules/X.Y.0`. Patch releases use `X.Y.Z` for both.
 
 The rootfs, system initramfs, installer initramfs, ISO, and USB installer all consume the configured kernel artifacts. Installer media generation fails closed if the configured kernel, installer initramfs, or system initramfs is missing. Alpine `linux-lts` remains available through `make menuconfig` for alternate builds.
 
@@ -177,11 +217,36 @@ The rootfs, system initramfs, installer initramfs, ISO, and USB installer all co
 
 | File | Size | Description |
 |------|------|-------------|
-| `firmware-4.0.<build>.squashfs` | ~56MB | Compressed root filesystem |
+| `firmware-4.0.<build>.squashfs` | varies | Compressed root filesystem |
 | `firmware-4.0.<build>.squashfs.sig` | 64B | Ed25519 signature |
 | `coyote-update-4.0.<build>.tar.gz` | varies | Signed update archive containing firmware and boot artifacts |
-| `coyote-installer-4.0.<build>.iso` | ~81MB | Bootable ISO for VMs/CD |
-| `coyote-installer-4.0.<build>.img` | 600MB | USB flash drive image |
+| `coyote-installer-4.0.<build>.iso` | varies | Bootable ISO for VMs/CD |
+| `coyote-installer-4.0.<build>.img` | 600 MiB | USB flash drive image |
+
+### Release gate
+
+Build both installers together, then qualify that exact build in a separate
+invocation from `build/`. Keep a trusted older ISO and its `.sha256` file for
+the upgrade and rollback tests.
+
+```bash
+make iso installer
+make release-gate BASELINE_ISO=/path/to/older-installer.iso
+```
+
+The gate checks the signed artifacts, runs the required suites and installs
+both media in disposable BIOS guests. It exits with an error if any required
+check fails or skips. See the [release checks](tests/release-blockers.md)
+for prerequisites, individual targets and remaining manual checks.
+
+## First boot and management access
+
+1. Select the target disk explicitly. With the default 4096 MiB boot partition, the installer requires at least 4161 MiB. Use a larger target for update staging and backups.
+2. Remove the installer and boot from the installed disk. At the local console, choose distinct WebAdmin `admin` and local `root` passwords of 12–72 bytes. There is no shared initial password. Configured appliances can boot unattended with an existing login. A factory reset requires local enrollment even if an SSH key remains.
+3. Sign in locally as `root` and run `coyote-config`. Under **Firewall Settings → Web Admin Hosts**, add the management client's IP address or trusted subnet. Confirm the change within 60 seconds. SSH has a separate allowlist. Empty lists block access under the default policy.
+4. Connect to WebAdmin over HTTPS. [Verify the device certificate](docs/administration.md#establish-management-access) before entering credentials. Use **System Settings** in the console to reset either account independently.
+
+If you lose access, follow the [management recovery steps](docs/administration.md#recover-management-access). For offline edits, firmware rollback or a last-resort reset, use the [installed boot menu](docs/administration.md#recover-from-the-installed-boot-menu).
 
 ## Web Administration
 
@@ -191,28 +256,48 @@ The web admin is a PHP application served by lighttpd at `https://<device-ip>/`.
 
 | Section | Capabilities |
 |---------|-------------|
-| **Dashboard** | System status, resource graphs (MRTG) |
-| **Network** | Interface configuration, static routes |
+| **Dashboard** | System and service status, MRTG graphs when samples are available |
+| **Network** | Interface configuration, VLANs, IPv4 and IPv6 static routes including `default` |
 | **Firewall** | ACLs, rules, address lists, access controls |
-| **NAT** | Port forwarding, masquerade rules |
-| **VPN** | IPSec tunnels, OpenVPN instances, WireGuard interfaces |
-| **Load Balancer** | HAProxy frontends, backends, statistics |
-| **DHCP** | Server settings, static reservations |
-| **Services** | Start/stop/enable system services |
-| **Certificates** | Upload, ACME/Let's Encrypt, web admin SSL assignment |
-| **System** | Hostname, DNS, syslog, NTP, backup/restore, password |
-| **Firmware** | Check for updates, download, upload, stage, and apply |
-| **Apply Config** | Review and apply pending changes with rollback safety |
+| **NAT** | IPv4 port forwarding for TCP, UDP or both, masquerade rules |
+| **VPN** (optional) | IPsec tunnels, OpenVPN instances and PKI, WireGuard interfaces and peers |
+| **Load Balancer** (optional) | HAProxy frontends, backends, failover and statistics |
+| **DHCP** | IPv4 ranges, client DNS servers and static reservations |
+| **Services** | View runtime and startup status, start, stop or restart supported services |
+| **Certificates** | Manual upload and WebAdmin TLS assignment |
+| **System** | Hostname, domain, timezone, appliance DNS, SSH port, UDP syslog, NTP, backups, restore, WebAdmin password, reboot and shutdown |
+| **Firmware** | Upload, verify, stage and apply signed updates. Online checks and downloads still need testing against the public service. |
+| **Tools** | IP subnet calculator and password generator |
+| **Apply Configuration** | Check, discard or apply the shared draft and resolve a pending trial |
 
 ### Configuration Management
 
-Configuration changes follow a safe apply model:
+Settings forms and staged restores share one draft across WebAdmin and API sessions. **Apply Configuration** applies the whole draft. Changes affecting connectivity require confirmation within 60 seconds. Test access from a new connection before confirming. The local watchdog restores the prior configuration on timeout or interruption and retries failed restoration. Other changes save on successful Apply.
 
-1. User edits settings — saved to **working config** (not yet active)
-2. User clicks **Apply Configuration** — changes applied to running system
-3. If changes include network settings — 60-second confirmation countdown
-4. If not confirmed — automatic rollback to previous configuration
-5. Confirmed changes are persisted to disk
+Passwords, certificate operations, backup creation and runtime service controls take effect separately. Backup downloads contain secrets. Restoring one preserves current login credentials. See [when settings take effect](docs/administration.md#when-settings-take-effect) for console operations, CLI save and load, and what survives a reboot.
+
+### Operating notes
+
+- **Network and DNS.** Use **System → DNS Servers** for the appliance's own lookups. Clear the field to use DNS from a DHCP interface. **DHCP** controls the addresses advertised to clients. With DNS forwarding disabled, dnsmasq serves DHCP only and blank DNS fields supply no resolver. The DHCPv4 client now identifies itself by its interface MAC across boots. An upstream server may issue a different lease once after upgrade. Bridge membership is unavailable in this build.
+- **SSH and logging.** The SSH port under **System** moves the Dropbear listener and its firewall rule together. Port 443 is reserved for HTTPS. Manage trusted hosts under **Firewall**. Send UDP syslog only over a trusted network.
+- **Services.** Start, stop and restart affect the running service only. Apply changes in the feature settings or use **Enable now and at boot** or **Disable now and at boot** where offered in `coyote-config`. The console can edit static routes and shows status for NAT and available VPN and load balancing components. Use WebAdmin to edit these three features. Check live state with `coyote-cli firewall status`, `coyote-cli vpn status` and `coyote-cli lb status`.
+- **VPN and load balancing.** Enable the components when building the image. Set a public endpoint reachable by VPN clients and explicitly allow the required traffic on trusted interfaces. For certificate-based IPsec, select a certificate with its matching private key and issuing CA. HAProxy's statistics listener is restricted to loopback.
+- **Certificates.** Upload a matching certificate and private key, assign it to WebAdmin and verify the served fingerprint. Replace the pair manually before expiry. ACME issuance and automated renewal remain disabled pending a working challenge service and staging validation.
+
+### WebAdmin API
+
+`GET /api/status` is a public health check that returns only `{"status":"ok"}`. Other API requests require a current WebAdmin `admin` session with any required password change completed. Send JSON for POST requests and copy the signed-in form's `_csrf_token` into the `X-CSRF-Token` header.
+
+| Request | Scope |
+|---------|-------|
+| `GET /api/status/system` | Hostname, firmware version and uptime |
+| `GET /api/config/status` | Draft and trial status |
+| `GET /api/config` | Editable system settings and status |
+| `POST /api/config` | Stage a `system` object containing only `hostname`, `domain`, `timezone` or `nameservers` |
+| `POST /api/config/apply` | Submit `{}` to apply the draft. Unrelated edits require review in WebAdmin. |
+| `POST /api/config/confirm` or `POST /api/config/rollback` | Submit `{"transaction":"<id>"}` for the current API-supported trial. |
+
+The disabled network status, firewall and load-balancer API routes return HTTP 410 to authorized requests. See the [release checks](tests/release-blockers.md) for verification steps.
 
 ## Firmware Signature Verification
 
@@ -233,45 +318,36 @@ Set `COYOTE_SIGNING_KEY` in `build/.local-config`:
 COYOTE_SIGNING_KEY="/path/to/firmware-signing.key"
 ```
 
-Firmware is signed automatically during `make firmware`.
+Keep the private key outside the repository. Provision the matching public key in both `initramfs/etc/coyote/keys/firmware-signing.pub` and `rootfs/etc/coyote/keys/firmware-signing.pub` before building. Existing devices must already trust that key. Firmware packaging and media creation reject missing signatures or mismatched keys.
 
-### Boot-Time Verification
+### Activation and rollback
 
-1. New firmware updates verified before being applied
-2. Current firmware verified before mounting
-3. Backup firmware tried if primary signature fails
-4. Recovery shell available if all verification fails
-
-Bypass with the `nosigcheck` kernel parameter (development only).
+- Upload the signed `coyote-update-<version>.tar.gz` archive and its matching `.sha256` and `.sig` sidecars together. The archive must be 10–128 MiB. Alternatively, place all three files together and run `firmware-update upload <archive.tar.gz>`. Check with `firmware-update verify staged`.
+- Applying the update reboots the appliance. Early startup verifies the archive and the complete kernel, initramfs and filesystem set, preserves the prior release, and reboots again before starting the new release. Do not interrupt these reboots.
+- Startup confirms a trial after configuration, firewall, configured services (`coyote-services`), watchdog, WebAdmin and SSH start successfully. A failed optional service can leave WebAdmin reachable for diagnosis while blocking confirmation. A trial that fails to reach this checkpoint is restored on the next normal boot. If the kernel or initramfs cannot start, use **Previous Version** in Syslinux or boot trusted installer media. The bootloader itself is outside the initramfs verification boundary.
+- **Previous Version** selects the older release for one boot. Choose **Rollback to previous firmware** in the installed recovery menu to restore the full previous release persistently. `firmware-update rollback` prints the recovery instructions. Unsigned boot payloads and signature bypasses are unsupported.
 
 ## Boot Sequence
 
 ### Normal Boot
 
-1. BIOS/UEFI loads syslinux bootloader
-2. Kernel + `initramfs.gz` loaded
-3. Init runs boot scripts in order:
-   - Mount proc, sys, dev
-   - Detect boot media
-   - Verify firmware signature
-   - Brief recovery menu window
-   - Mount squashfs firmware
-   - Create writable tmpfs overlays
-   - Pivot root into firmware
-4. OpenRC starts system services
+1. BIOS starts Syslinux, which loads the kernel and `initramfs.gz`.
+2. Early startup finds the boot disk, processes pending updates or rollback and verifies the selected release.
+3. Press **r** during the three-second prompt for recovery. **Rescue Mode** opens the menu directly.
+4. Startup mounts SquashFS, prepares writable overlays and switches to the firmware root.
+5. OpenRC loads the configuration and starts services. A trial release must pass the startup checks before it becomes permanent.
 
 ### Installer Boot
 
-1. Boot from USB/ISO with `installer` kernel parameter
-2. Installer initramfs finds and mounts installer media
-3. `installer-init` runs (bypasses OpenRC)
-4. Installation TUI launches on tty1
+1. Boot the USB image or ISO. The installer initramfs finds and mounts its media.
+2. It verifies the firmware, kernel and both initramfs files before mounting the firmware.
+3. `installer-init` launches the installer on tty1. The installer's **Rescue Mode** opens a shell.
 
 ## Partition Layout (Installed System)
 
 | Partition | Size | Filesystem | Contents |
 |-----------|------|------------|----------|
-| Boot | Configurable (default 4GB) | FAT32 | Kernel, initramfs, firmware squashfs |
+| Boot | Configurable (default 4096 MiB) | FAT32 | Kernel, initramfs, firmware SquashFS and previous release when available |
 | Config | Remaining | ext4 | Persistent configuration |
 
 ## PHP Namespaces
@@ -283,7 +359,7 @@ Bypass with the `nosigcheck` kernel parameter (development only).
 | `Coyote\Firewall\` | Firewall rules, ACLs, NAT |
 | `Coyote\Vpn\` | IPSec, OpenVPN, WireGuard |
 | `Coyote\LoadBalancer\` | HAProxy frontend/backend management |
-| `Coyote\Certificate\` | Certificate store, ACME, and validation |
+| `Coyote\Certificate\` | Certificate store, validation and TLS installation |
 | `Coyote\Util\` | Utility classes |
 | `Coyote\WebAdmin\` | Web admin controllers, routing, services |
 

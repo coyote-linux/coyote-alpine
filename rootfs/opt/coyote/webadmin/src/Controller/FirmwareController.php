@@ -120,16 +120,14 @@ class FirmwareController extends BaseController
 
     public function upload(array $params = []): void
     {
-        if (empty($_FILES['firmware_file'])) {
-            $this->flash('error', 'No file uploaded');
-            $this->redirect('/firmware');
-            return;
-        }
-
-        $result = $this->firmwareService->uploadUpdate($_FILES['firmware_file']);
+        $result = $this->firmwareService->uploadUpdate(
+            $_FILES['firmware_file'] ?? [],
+            $_FILES['firmware_checksum'] ?? [],
+            $_FILES['firmware_signature'] ?? []
+        );
 
         if ($result['success']) {
-            $this->flash('success', 'Firmware uploaded and staged successfully. You can now apply the update.');
+            $this->flash('success', 'Firmware signatures and checksums verified. Update staged. You can now apply the update.');
         } else {
             $this->flash('error', 'Upload failed: ' . $result['error']);
         }

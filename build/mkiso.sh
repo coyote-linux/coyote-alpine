@@ -19,9 +19,11 @@ FIRMWARE_FILE=$(ls -t "${BUILD_DIR}"/firmware-*.squashfs 2>/dev/null | head -1)
 if [ -n "$FIRMWARE_FILE" ]; then
     VERSION=$(basename "$FIRMWARE_FILE" | sed 's/firmware-\(.*\)\.squashfs/\1/')
 else
-    VERSION="4.0.0"
-    echo "Warning: No firmware found, using default version $VERSION"
+    echo "Error: No firmware found" >&2
+    exit 1
 fi
+"$(dirname "$0")/check-signing.sh" "$FIRMWARE_FILE" "$BUILD_DIR/vmlinuz" \
+    "$BUILD_DIR/initramfs.cpio.gz" "$BUILD_DIR/initramfs-installer.cpio.gz"
 echo "Building ISO for Coyote Linux $VERSION"
 
 # Check for ISO creation tool (prefer xorriso, fall back to genisoimage/mkisofs)
@@ -92,9 +94,7 @@ if [ -f "${BUILD_DIR}/vmlinuz" ]; then
     cp "${BUILD_DIR}/vmlinuz" "${ISO_BUILD}/boot/vmlinuz"
     (cd "${ISO_BUILD}/boot" && sha256sum vmlinuz > vmlinuz.sha256)
 
-    if [ -f "${BUILD_DIR}/vmlinuz.sig" ]; then
-        cp "${BUILD_DIR}/vmlinuz.sig" "${ISO_BUILD}/boot/vmlinuz.sig"
-    fi
+    cp "${BUILD_DIR}/vmlinuz.sig" "${ISO_BUILD}/boot/vmlinuz.sig"
 else
     echo "Error: Kernel not found at ${BUILD_DIR}/vmlinuz"
     echo "Run 'make initramfs' first"
@@ -106,9 +106,7 @@ if [ -f "${BUILD_DIR}/initramfs-installer.cpio.gz" ]; then
     cp "${BUILD_DIR}/initramfs-installer.cpio.gz" "${ISO_BUILD}/boot/initramfs.gz"
     (cd "${ISO_BUILD}/boot" && sha256sum initramfs.gz > initramfs.gz.sha256)
 
-    if [ -f "${BUILD_DIR}/initramfs-installer.cpio.gz.sig" ]; then
-        cp "${BUILD_DIR}/initramfs-installer.cpio.gz.sig" "${ISO_BUILD}/boot/initramfs.gz.sig"
-    fi
+    cp "${BUILD_DIR}/initramfs-installer.cpio.gz.sig" "${ISO_BUILD}/boot/initramfs.gz.sig"
 else
     echo "Error: Installer initramfs not found at ${BUILD_DIR}/initramfs-installer.cpio.gz"
     echo "Run 'make initramfs-installer' first"
@@ -125,9 +123,7 @@ if [ -f "${BUILD_DIR}/initramfs.cpio.gz" ]; then
     cp "${BUILD_DIR}/initramfs.cpio.gz" "${ISO_BUILD}/boot/initramfs-system.gz"
     (cd "${ISO_BUILD}/boot" && sha256sum initramfs-system.gz > initramfs-system.gz.sha256)
 
-    if [ -f "${BUILD_DIR}/initramfs.cpio.gz.sig" ]; then
-        cp "${BUILD_DIR}/initramfs.cpio.gz.sig" "${ISO_BUILD}/boot/initramfs-system.gz.sig"
-    fi
+    cp "${BUILD_DIR}/initramfs.cpio.gz.sig" "${ISO_BUILD}/boot/initramfs-system.gz.sig"
 else
     echo "Error: System initramfs not found at ${BUILD_DIR}/initramfs.cpio.gz"
     echo "Run 'make initramfs' first"
@@ -139,16 +135,8 @@ echo "Copying firmware..."
 FIRMWARE_SRC="$FIRMWARE_FILE"
 if [ -n "$FIRMWARE_SRC" ] && [ -f "$FIRMWARE_SRC" ]; then
     cp "$FIRMWARE_SRC" "${ISO_BUILD}/firmware/current.squashfs"
-    if [ -f "${FIRMWARE_SRC}.sha256" ]; then
-        cp "${FIRMWARE_SRC}.sha256" "${ISO_BUILD}/firmware/current.squashfs.sha256"
-    fi
-    # Copy signature file if it exists
-    if [ -f "${FIRMWARE_SRC}.sig" ]; then
-        echo "Copying firmware signature..."
-        cp "${FIRMWARE_SRC}.sig" "${ISO_BUILD}/firmware/current.squashfs.sig"
-    else
-        echo "Note: No firmware signature found (unsigned build)"
-    fi
+    cp "${FIRMWARE_SRC}.sha256" "${ISO_BUILD}/firmware/current.squashfs.sha256"
+    cp "${FIRMWARE_SRC}.sig" "${ISO_BUILD}/firmware/current.squashfs.sig"
     # Write version file for installer to read
     echo "$VERSION" > "${ISO_BUILD}/firmware/version"
 else

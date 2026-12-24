@@ -3,8 +3,9 @@
 namespace Coyote\WebAdmin\Controller;
 
 use Coyote\Config\ConfigManager;
+use Coyote\System\ConfigLock;
+use Coyote\WebAdmin\Csrf;
 use Coyote\System\PrivilegedExecutor;
-use Coyote\System\RootPasswordManager;
 use Coyote\WebAdmin\Auth;
 use Coyote\WebAdmin\Service\ConfigService;
 use Coyote\WebAdmin\Service\ApplyService;
@@ -60,6 +61,12 @@ class SystemController extends BaseController
             $errors[] = 'Invalid domain format';
         }
 
+        $sshPort = $this->post('ssh_port', null);
+        if ($sshPort !== null && (!is_string($sshPort)
+            || !filter_var($sshPort, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 65535]])
+            || (int)$sshPort === 443)) {
+            $errors[] = 'Choose an SSH port between 1 and 65535 other than HTTPS port 443';
+        }
         $dnsServers = [];
         if (!empty($nameservers)) {
             $servers = preg_split('/[\s,]+/', $nameservers);
@@ -85,6 +92,9 @@ class SystemController extends BaseController
         $config->set('system.domain', $domain);
         $config->set('system.timezone', $timezone);
         $config->set('system.nameservers', $dnsServers);
+        if ($sshPort !== null) {
+            $config->set('services.ssh.port', (int)$sshPort);
+        }
 
         if ($this->configService->saveWorkingConfig($config)) {
             $this->flash('success', 'Settings saved. Click "Apply Configuration" to activate changes.');
@@ -98,15 +108,15 @@ class SystemController extends BaseController
     public function saveSyslog(array $params = []): void
     {
         $enabled = (bool)$this->post('syslog_remote_enabled', false);
-        $host = trim($this->post('syslog_remote_host', ''));
-        $port = (int)$this->post('syslog_remote_port', 514);
-        $protocol = trim($this->post('syslog_remote_protocol', 'udp'));
-
-        if ($port < 1 || $port > 65535) {
-            $port = 514;
-        }
-        if (!in_array($protocol, ['udp', 'tcp'], true)) {
-            $protocol = 'udp';
+        $host = $this->post('syslog_remote_host', '');
+        $host = is_string($host) ? trim($host) : '';
+        $port = filter_var($this->post('syslog_remote_port', 514), FILTER_VALIDATE_INT);
+        $protocol = $this->post('syslog_remote_protocol', 'udp');
+        if ($port < 1 || $port > 65535 || $protocol !== 'udp'
+            || ($enabled && !\Coyote\Config\ConfigValidator::validServer($host))) {
+            $this->flash('error', 'Enter a valid remote syslog host and UDP port (1–65535).');
+            $this->redirect('/system');
+            return;
         }
 
         $config = $this->configService->getWorkingConfig();
@@ -172,114 +182,35 @@ class SystemController extends BaseController
      */
     public function showPasswordForm(array $params = []): void
     {
-        $this->flash('info', 'Please set new admin and root passwords');
         $this->redirect('/system#password');
     }
 
-    /**
-     * Process a password change request.
-     *
-     * Validates the new password, hashes it, and stores it in the
-     * working configuration. The password takes effect immediately
-     * for new login sessions without requiring an apply cycle.
-     */
+    /** Rotate only the existing WebAdmin admin account. */
     public function changePassword(array $params = []): void
     {
-        $currentPassword = $this->post('current_password', '');
-        $newPassword = $this->post('new_password', '');
-        $confirmPassword = $this->post('confirm_password', '');
-
-        // Validate inputs
-        if (empty($newPassword) || empty($confirmPassword)) {
-            $this->flash('error', 'New password and confirmation are required');
-            $this->redirect('/system#password');
-            return;
-        }
-
-        if ($newPassword !== $confirmPassword) {
+        $current = $this->post('current_password', '');
+        $password = $this->post('new_password', '');
+        $confirm = $this->post('confirm_password', '');
+        if (!is_string($current) || $current === '' || !is_string($password) || $password === '') {
+            $this->flash('error', 'Current and new passwords are required');
+        } elseif ($password !== $confirm) {
             $this->flash('error', 'Passwords do not match');
-            $this->redirect('/system#password');
-            return;
-        }
-
-        if (strlen($newPassword) < 8) {
-            $this->flash('error', 'Password must be at least 8 characters');
-            $this->redirect('/system#password');
-            return;
-        }
-
-        // Verify current password (unless using default credentials)
-        $configService = new ConfigService();
-        $config = $configService->getWorkingConfig();
-        $users = $config->get('users', []);
-
-        $adminPasswordHash = '';
-        foreach ($users as $user) {
-            if (($user['username'] ?? '') === 'admin') {
-                $adminPasswordHash = (string)($user['password_hash'] ?? '');
-                break;
-            }
-        }
-
-        if ($adminPasswordHash !== '') {
-            if ($currentPassword === '') {
-                $this->flash('error', 'Current password is required');
-                $this->redirect('/system#password');
-                return;
-            }
-
-            if (!password_verify($currentPassword, $adminPasswordHash)) {
-                $this->flash('error', 'Current password is incorrect');
-                $this->redirect('/system#password');
-                return;
-            }
-        }
-
-        // Hash and store the new passwords
-        try {
-            $hash = Auth::hashPassword($newPassword);
-            $rootHash = RootPasswordManager::hashPassword($newPassword);
-        } catch (\Throwable $e) {
-            $this->flash('error', 'Failed to prepare password change: ' . $e->getMessage());
-            $this->redirect('/system#password');
-            return;
-        }
-
-        $found = false;
-        foreach ($users as &$user) {
-            if ($user['username'] === 'admin') {
-                $user['password_hash'] = $hash;
-                $found = true;
-                break;
-            }
-        }
-        unset($user);
-
-        if (!$found) {
-            $users[] = [
-                'username' => 'admin',
-                'password_hash' => $hash,
-            ];
-        }
-
-        $config->set('users', $users);
-        $config->set(RootPasswordManager::CONFIG_PATH, $rootHash);
-
-        $persisted = $configService->saveWorkingConfig($config)
-            && $configService->promoteWorkingToRunning()
-            && $configService->saveRunningToPersistent();
-
-        if (!$persisted) {
-            $detail = $configService->getLastError();
-            $message = $detail === '' ? 'Failed to save password' : 'Failed to save password: ' . $detail;
-            $this->flash('error', $message);
-        } elseif (!RootPasswordManager::applyHashToShadow($rootHash)) {
-            $this->flash('error', 'Password saved, but failed to update the root account immediately');
         } else {
-            $this->flash('success', 'Admin and root passwords changed successfully');
+            try {
+                (new Auth())->changeAdminPassword($this->configService, $current, $password);
+                $this->redirect('/login');
+                return;
+            } catch (\DomainException $e) {
+                $this->renderError('Administrator access required', 403);
+                return;
+            } catch (\InvalidArgumentException $e) {
+                $this->flash('error', $e->getMessage());
+            } catch (\Throwable $e) {
+                $this->flash('error', $this->configService->getLastError() ?: 'Failed to update WebAdmin credentials');
+            }
         }
 
-        $this->redirect('/system');
+        $this->redirect('/system#password');
     }
 
     /**
@@ -307,7 +238,7 @@ class SystemController extends BaseController
      */
     public function confirmConfig(array $params = []): void
     {
-        $result = $this->applyService->confirm();
+        $result = $this->applyService->confirm((string)$this->post('transaction', ''));
 
         if ($result['success']) {
             $this->flash('success', $result['message']);
@@ -323,7 +254,7 @@ class SystemController extends BaseController
      */
     public function cancelConfig(array $params = []): void
     {
-        $result = $this->applyService->cancel();
+        $result = $this->applyService->cancel((string)$this->post('transaction', ''));
 
         if ($result['success']) {
             $this->flash('info', $result['message']);
@@ -384,169 +315,101 @@ class SystemController extends BaseController
         $executor->poweroff();
     }
 
-    /**
-     * Create a configuration backup.
-     */
     public function backup(array $params = []): void
     {
-        $configManager = new ConfigManager();
-        $backupName = 'backup-' . date('Y-m-d-His');
-
-        if ($configManager->backup($backupName)) {
-            $this->flash('success', "Backup created: {$backupName}");
-        } else {
-            $this->flash('error', 'Failed to create backup');
+        $name = 'backup-' . date('Y-m-d-His');
+        try {
+            if (!ConfigLock::run(fn() => (new ConfigManager())->backup($name))) {
+                throw new \RuntimeException('No saved configuration or backup already exists');
+            }
+            $this->flash('success', "Backup created: {$name}");
+        } catch (\Throwable $e) {
+            $this->flash('error', 'Cannot create backup: ' . $e->getMessage());
         }
-
         $this->redirect('/system');
     }
 
-    /**
-     * Download configuration as JSON.
-     */
+    /** Full export is an explicit, authenticated action. It must not reload RAM. */
     public function downloadBackup(array $params = []): void
     {
-        $configManager = new ConfigManager();
+        $auth = new Auth();
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || $auth->isBypassed()
+            || !$auth->isAuthenticated() || !Csrf::validate(Csrf::getRequestToken())) {
+            $this->renderError('Authenticated backup request required', 403);
+            return;
+        }
 
         try {
-            $config = $configManager->load()->toArray();
-            $json = json_encode($config, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-
-            $filename = 'coyote-config-' . date('Y-m-d-His') . '.json';
-
-            header('Content-Type: application/json');
-            header('Content-Disposition: attachment; filename="' . $filename . '"');
-            header('Content-Length: ' . strlen($json));
-
-            echo $json;
-            exit;
-        } catch (\Exception $e) {
-            $this->flash('error', 'Failed to export configuration');
+            $saved = (new ConfigManager())->readPersistent();
+            $json = json_encode($saved->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        } catch (\Throwable $e) {
+            $this->flash('error', 'Failed to export saved configuration');
             $this->redirect('/system');
+            return;
         }
+
+        $filename = 'coyote-config-' . date('Y-m-d-His') . '.json';
+        header('Cache-Control: private, no-store');
+        header('Content-Type: application/json');
+        header('Content-Disposition: attachment; filename="' . $filename . '"');
+        header('Content-Length: ' . strlen($json));
+        echo $json;
     }
 
-    /**
-     * Restore configuration from a backup.
-     *
-     * The backup is loaded into working-config. The user must then click
-     * "Apply Configuration" to activate it.
-     */
     public function restore(array $params = []): void
     {
-        $backupName = $this->post('backup_name', '');
-
-        if (empty($backupName)) {
-            $this->flash('error', 'No backup selected');
-            $this->redirect('/system');
-            return;
-        }
-
-        // Sanitize backup name to prevent directory traversal
-        $backupName = basename($backupName);
-
-        // Allow backup names with various prefixes (backup-, pre-restore-, pre-upload-, etc.)
-        if (!preg_match('/^[a-z]+-[\d-]+$/i', $backupName)) {
-            $this->flash('error', 'Invalid backup name');
-            $this->redirect('/system');
-            return;
-        }
-
-        // Load the backup file
-        $backupFile = '/mnt/config/backups/' . $backupName . '.json';
-        if (!file_exists($backupFile)) {
-            $this->flash('error', 'Backup file not found');
-            $this->redirect('/system');
-            return;
-        }
-
-        $loader = new \Coyote\Config\ConfigLoader();
-        try {
-            $configData = $loader->load($backupFile);
-            $config = new \Coyote\Config\RunningConfig($configData);
-
-            if ($this->configService->saveWorkingConfig($config)) {
-                $this->flash('success', "Backup {$backupName} loaded. Click \"Apply Configuration\" to activate it.");
-            } else {
-                $this->flash('error', 'Failed to load backup into working configuration');
+        $name = $this->post('backup_name');
+        $this->stageRestore(function (ConfigManager $manager) use ($name) {
+            if (!is_string($name)) {
+                throw new \InvalidArgumentException('No backup selected');
             }
-        } catch (\Exception $e) {
-            $this->flash('error', 'Failed to load backup: ' . $e->getMessage());
-        }
-
-        $this->redirect('/system');
+            return $manager->loadBackup($name);
+        });
     }
 
-    /**
-     * Upload and restore configuration from file.
-     *
-     * The uploaded configuration is saved to working-config. The user must
-     * then click "Apply Configuration" to activate it.
-     */
     public function uploadRestore(array $params = []): void
     {
-        if (!isset($_FILES['config_file']) || $_FILES['config_file']['error'] !== UPLOAD_ERR_OK) {
-            $this->flash('error', 'No file uploaded or upload error');
-            $this->redirect('/system');
-            return;
+        $this->stageRestore(function (ConfigManager $manager) {
+            $upload = $_FILES['config_file'] ?? [];
+            $file = $upload['tmp_name'] ?? null;
+            if (($upload['error'] ?? null) !== UPLOAD_ERR_OK || !is_string($file) || !is_uploaded_file($file)) {
+                throw new \RuntimeException('No file uploaded or upload error');
+            }
+            return $manager->loadRestoreFile($file);
+        });
+    }
+
+    private function stageRestore(callable $readCandidate): void
+    {
+        try {
+            ConfigLock::run(function () use ($readCandidate) {
+                if (ConfigLock::pending()) {
+                    throw new \RuntimeException('Confirm or cancel the pending configuration first');
+                }
+
+                $candidate = $readCandidate(new ConfigManager());
+                if (!$this->configService->saveWorkingConfig($candidate)) {
+                    throw new \RuntimeException('Cannot save working configuration');
+                }
+            });
+            $this->flash('success', 'Backup staged with current credentials. Click "Apply Configuration" to activate it.');
+        } catch (\Throwable $e) {
+            $this->flash('error', 'Cannot restore backup: ' . $e->getMessage());
         }
-
-        $uploadedFile = $_FILES['config_file']['tmp_name'];
-        $content = file_get_contents($uploadedFile);
-
-        // Validate JSON
-        $configData = json_decode($content, true);
-        if ($configData === null) {
-            $this->flash('error', 'Invalid JSON file');
-            $this->redirect('/system');
-            return;
-        }
-
-        // Basic validation - must have system section
-        if (!isset($configData['system'])) {
-            $this->flash('error', 'Invalid configuration file: missing system section');
-            $this->redirect('/system');
-            return;
-        }
-
-        // Save to working configuration
-        $config = new \Coyote\Config\RunningConfig($configData);
-        if ($this->configService->saveWorkingConfig($config)) {
-            $this->flash('success', 'Configuration uploaded. Click "Apply Configuration" to activate it.');
-        } else {
-            $this->flash('error', 'Failed to save uploaded configuration');
-        }
-
         $this->redirect('/system');
     }
 
-    /**
-     * Delete a backup.
-     */
     public function deleteBackup(array $params = []): void
     {
-        $backupName = $this->post('backup_name', '');
-
-        if (empty($backupName)) {
-            $this->flash('error', 'No backup specified');
-            $this->redirect('/system');
-            return;
+        $name = $this->post('backup_name');
+        try {
+            if (!is_string($name) || !ConfigLock::run(fn() => (new ConfigManager())->deleteBackup($name))) {
+                throw new \RuntimeException('Backup missing or cannot be removed');
+            }
+            $this->flash('success', "Backup deleted: {$name}");
+        } catch (\Throwable $e) {
+            $this->flash('error', 'Cannot delete backup: ' . $e->getMessage());
         }
-
-        // Sanitize backup name
-        $backupName = basename($backupName);
-        $backupFile = '/mnt/config/backups/' . $backupName . '.json';
-
-        $this->remountConfig(true);
-        $deleted = file_exists($backupFile) && unlink($backupFile);
-        $this->remountConfig(false);
-
-        if ($deleted) {
-            $this->flash('success', "Backup deleted: {$backupName}");
-        } else {
-            $this->flash('error', 'Failed to delete backup');
-        }
-
         $this->redirect('/system');
     }
 
@@ -594,9 +457,10 @@ class SystemController extends BaseController
             'hostname' => $config['system']['hostname'] ?? 'coyote',
             'domain' => $config['system']['domain'] ?? '',
             'timezone' => $config['system']['timezone'] ?? 'UTC',
+            'sshPort' => $config['services']['ssh']['port'] ?? 22,
             'nameservers' => $nameservers,
             'timezones' => \DateTimeZone::listIdentifiers(),
-            'backups' => $this->listBackups(),
+            'backups' => (new ConfigManager())->listBackups(),
             'applyStatus' => $this->applyService->getStatus(),
             'forcePasswordChange' => $forcePasswordChange,
             'syslogRemoteEnabled' => $config['services']['syslog']['remote_enabled'] ?? false,
@@ -606,54 +470,6 @@ class SystemController extends BaseController
             'ntpEnabled' => $config['services']['ntp']['enabled'] ?? true,
             'ntpServers' => $config['services']['ntp']['servers'] ?? ['pool.ntp.org'],
         ];
-    }
-
-    /**
-     * Remount the config partition.
-     *
-     * @param bool $writable True for read-write, false for read-only
-     * @return bool True if successful
-     */
-    private function remountConfig(bool $writable): bool
-    {
-        $executor = new PrivilegedExecutor();
-
-        if ($writable) {
-            $result = $executor->mountConfigRw();
-        } else {
-            $result = $executor->mountConfigRo();
-        }
-
-        return $result['success'];
-    }
-
-    /**
-     * List available backups.
-     */
-    private function listBackups(): array
-    {
-        $backupDir = '/mnt/config/backups';
-        $backups = [];
-
-        if (is_dir($backupDir)) {
-            foreach (scandir($backupDir) as $file) {
-                if (preg_match('/^(.+)\.json$/', $file, $matches)) {
-                    $backupPath = $backupDir . '/' . $file;
-                    $backups[] = [
-                        'name' => $matches[1],
-                        'date' => date('Y-m-d H:i:s', filemtime($backupPath)),
-                        'size' => filesize($backupPath),
-                    ];
-                }
-            }
-        }
-
-        // Sort by date descending
-        usort($backups, function ($a, $b) {
-            return strcmp($b['date'], $a['date']);
-        });
-
-        return $backups;
     }
 
     /**

@@ -17,55 +17,77 @@ class ConfigValidator
     {
         $errors = [];
 
-        // Validate system section
-        if (isset($config['system'])) {
-            $errors = array_merge($errors, $this->validateSystem($config['system']));
+        if (!is_array($config['system'] ?? null)) {
+            return ['Missing or invalid system section'];
         }
 
-        // Validate network section
-        if (isset($config['network'])) {
-            $errors = array_merge($errors, $this->validateNetwork($config['network']));
+        foreach (['network', 'services', 'firewall', 'vpn', 'loadbalancer'] as $section) {
+            if (array_key_exists($section, $config)
+                && (!is_array($config[$section]) || ($config[$section] && array_is_list($config[$section])))) {
+                $errors[] = "Invalid {$section} section";
+            }
         }
 
-        // Validate services section
-        if (isset($config['services'])) {
-            $errors = array_merge($errors, $this->validateServices($config['services']));
+        if (array_key_exists('users', $config)) {
+            if (!is_array($config['users']) || !array_is_list($config['users'])) {
+                $errors[] = 'Invalid users list';
+            } else {
+                foreach ($config['users'] as $user) {
+                    if (!is_array($user) || !is_string($user['username'] ?? null) || $user['username'] === ''
+                        || !is_string($user['password_hash'] ?? null) || $user['password_hash'] === '') {
+                        $errors[] = 'Invalid user entry';
+                    }
+                }
+            }
         }
 
-        if (isset($config['firewall'])) {
-            $errors = array_merge($errors, $this->validateFirewall($config['firewall']));
+        if ($errors) {
+            return $errors;
         }
 
-        return $errors;
+        try {
+            \Coyote\Vpn\VpnValidator::validate($config['vpn'] ?? []);
+        } catch (\InvalidArgumentException $error) {
+            $errors[] = $error->getMessage();
+        }
+
+        return array_merge(
+            $errors,
+            \Coyote\LoadBalancer\HaproxyConfig::validate($config['loadbalancer'] ?? []),
+            $this->validateSystem($config['system']),
+            $this->validateNetwork($config['network'] ?? []),
+            $this->validateServices($config['services'] ?? []),
+            $this->validateFirewall($config['firewall'] ?? [])
+        );
     }
 
-    /**
-     * Validate the system configuration section.
-     *
-     * @param array $system System configuration
-     * @return array Validation errors
-     */
     private function validateSystem(array $system): array
     {
         $errors = [];
 
-        // Validate hostname
-        if (isset($system['hostname'])) {
-            if (!preg_match('/^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?$/', $system['hostname'])) {
-                $errors[] = 'Invalid hostname format';
+        if (!is_string($system['hostname'] ?? null)
+            || !preg_match('/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/D', $system['hostname'])) {
+            $errors[] = 'Invalid or missing hostname';
+        }
+
+        foreach (['domain', 'timeserver'] as $key) {
+            if (isset($system[$key]) && $system[$key] !== '' && !self::validServer($system[$key])) {
+                $errors[] = "Invalid system {$key}";
             }
         }
 
-        // Validate timezone
-        if (isset($system['timezone'])) {
-            $timezones = \DateTimeZone::listIdentifiers();
-            if (!in_array($system['timezone'], $timezones, true)) {
-                $errors[] = 'Invalid timezone: ' . $system['timezone'];
-            }
+        if (array_key_exists('timezone', $system)
+            && !in_array($system['timezone'], \DateTimeZone::listIdentifiers(), true)) {
+            $errors[] = 'Invalid timezone';
         }
 
-        if (isset($system['root_password_hash']) && $system['root_password_hash'] !== '') {
-            if (!is_string($system['root_password_hash']) || !$this->isValidRootPasswordHash($system['root_password_hash'])) {
+        if (array_key_exists('nameservers', $system) && !$this->validIpList($system['nameservers'])) {
+            $errors[] = 'Invalid system nameservers';
+        }
+
+        if (array_key_exists('root_password_hash', $system) && $system['root_password_hash'] !== '') {
+            if (!is_string($system['root_password_hash'])
+                || !\Coyote\System\RootPasswordManager::isValidHash($system['root_password_hash'])) {
                 $errors[] = 'Invalid root password hash';
             }
         }
@@ -73,83 +95,180 @@ class ConfigValidator
         return $errors;
     }
 
-    private function isValidRootPasswordHash(string $hash): bool
+    public static function validServer(mixed $server): bool
     {
-        return preg_match('/^\$6\$(rounds=[1-9][0-9]*\$)?[A-Za-z0-9.\/]{1,16}\$[A-Za-z0-9.\/]{43,128}$/', $hash) === 1;
+        return is_string($server) && $server !== '' && (filter_var($server, FILTER_VALIDATE_IP)
+            || filter_var($server, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME));
     }
 
-    /**
-     * Validate the network configuration section.
-     *
-     * @param array $network Network configuration
-     * @return array Validation errors
-     */
+    private function validIpList(mixed $servers): bool
+    {
+        if (!is_array($servers) || !array_is_list($servers)) {
+            return false;
+        }
+        foreach ($servers as $server) {
+            if (!is_string($server) || !filter_var($server, FILTER_VALIDATE_IP)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private function validCidr(mixed $value): bool
+    {
+        if (!is_string($value) || !preg_match('~^([^/]+)/(0|[1-9][0-9]{0,2})$~D', $value, $matches)) {
+            return false;
+        }
+
+        $limit = str_contains($matches[1], ':') ? 128 : 32;
+        return filter_var($matches[1], FILTER_VALIDATE_IP) !== false && (int)$matches[2] <= $limit;
+    }
+
+    private function validInterfaceName(mixed $value): bool
+    {
+        return is_string($value) && preg_match('/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}$/D', $value) === 1;
+    }
+
     private function validateNetwork(array $network): array
     {
         $errors = [];
+        foreach (['interfaces', 'routes'] as $field) {
+            if (array_key_exists($field, $network)
+                && (!is_array($network[$field]) || !array_is_list($network[$field]))) {
+                return ["Invalid network.{$field} list"];
+            }
+        }
 
-        // Validate interfaces
-        if (isset($network['interfaces']) && is_array($network['interfaces'])) {
-            foreach ($network['interfaces'] as $name => $iface) {
-                if (isset($iface['ipv4']['address'])) {
-                    if (!filter_var($iface['ipv4']['address'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-                        $errors[] = "Invalid IPv4 address for interface {$name}";
+        $seen = [];
+        foreach ($network['interfaces'] ?? [] as $i => $iface) {
+            if (!is_array($iface) || !$this->validInterfaceName($iface['name'] ?? null)) {
+                $errors[] = "Invalid interface at index {$i}";
+                continue;
+            }
+            $name = $iface['name'];
+            if (isset($seen[$name])) {
+                $errors[] = "Duplicate network interface {$name}";
+            }
+            $seen[$name] = true;
+
+            if (!in_array($iface['type'] ?? null, ['static', 'disabled', 'dhcp', 'pppoe'], true)) {
+                $errors[] = "Invalid type for interface {$name}";
+            }
+            if (array_key_exists('enabled', $iface) && !is_bool($iface['enabled'])) {
+                $errors[] = "Invalid enabled flag for interface {$name}";
+            }
+
+            if (isset($iface['mtu']) && (!is_int($iface['mtu']) || $iface['mtu'] < 576 || $iface['mtu'] > 9000)) {
+                $errors[] = "Invalid MTU for interface {$name}";
+            }
+            if (!empty($iface['mac_override']) && (!is_string($iface['mac_override'])
+                || !preg_match('/\A(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\z/i', $iface['mac_override']))) {
+                $errors[] = "Invalid MAC address for interface {$name}";
+            }
+            $vlans = $iface['vlans'] ?? [];
+            if (!is_array($vlans) || !array_is_list($vlans)) {
+                $errors[] = "Invalid VLAN list for interface {$name}";
+            } else {
+                foreach ($vlans as $id) {
+                    if (!is_int($id) || $id < 1 || $id > 4094 || strlen("{$name}.{$id}") > 15) {
+                        $errors[] = "Invalid VLAN for interface {$name}";
                     }
                 }
-                if (isset($iface['ipv6']['address'])) {
-                    if (!filter_var($iface['ipv6']['address'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-                        $errors[] = "Invalid IPv6 address for interface {$name}";
-                    }
+            }
+            $addresses = array_key_exists('addresses', $iface) ? $iface['addresses'] : [];
+            if (!is_array($addresses) || !array_is_list($addresses)) {
+                $errors[] = "Invalid addresses list for interface {$name}";
+                continue;
+            }
+            if (array_key_exists('address', $iface) && $iface['address'] !== '') {
+                $addresses[] = $iface['address'];
+            }
+            if (($iface['type'] ?? '') === 'static' && ($iface['enabled'] ?? true) && !$addresses) {
+                $errors[] = "Missing static address for interface {$name}";
+            }
+            foreach ($addresses as $index => $address) {
+                if (!$this->validCidr($address)) {
+                    $errors[] = "Invalid CIDR address for interface {$name} at index {$index}";
+                }
+            }
+
+            foreach (['ipv4' => FILTER_FLAG_IPV4, 'ipv6' => FILTER_FLAG_IPV6] as $key => $flag) {
+                if (array_key_exists($key, $iface) && (!is_array($iface[$key])
+                    || (isset($iface[$key]['address']) && !filter_var($iface[$key]['address'], FILTER_VALIDATE_IP, $flag)))) {
+                    $errors[] = "Invalid {$key} address for interface {$name}";
                 }
             }
         }
 
-        // Validate routes
-        if (isset($network['routes']) && is_array($network['routes'])) {
-            foreach ($network['routes'] as $i => $route) {
-                if (isset($route['gateway'])) {
-                    if (!filter_var($route['gateway'], FILTER_VALIDATE_IP)) {
-                        $errors[] = "Invalid gateway IP in route {$i}";
-                    }
-                }
+        foreach ($network['routes'] ?? [] as $i => $route) {
+            if (!is_array($route) || (($route['destination'] ?? null) !== 'default'
+                && !$this->validCidr($route['destination'] ?? null))) {
+                $errors[] = "Invalid destination in route {$i}";
+                continue;
+            }
+            $device = $route['interface'] ?? $route['device'] ?? '';
+            if ($device !== '' && !$this->validInterfaceName($device)) {
+                $errors[] = "Invalid interface in route {$i}";
+            }
+            if (isset($route['metric']) && (!is_int($route['metric']) || $route['metric'] < 0 || $route['metric'] > 4294967295)) {
+                $errors[] = "Invalid metric in route {$i}";
+            }
+            $gateway = $route['gateway'] ?? '';
+            if ($gateway === '' && $device === '') {
+                $errors[] = "Missing gateway or device in route {$i}";
+            } elseif ($gateway !== '' && (!is_string($gateway) || !filter_var($gateway, FILTER_VALIDATE_IP)
+                || ($route['destination'] !== 'default' && str_contains($gateway, ':') !== str_contains($route['destination'], ':')))) {
+                $errors[] = "Invalid gateway IP in route {$i}";
             }
         }
 
         return $errors;
     }
 
-    /**
-     * Validate the services configuration section.
-     *
-     * @param array $services Services configuration
-     * @return array Validation errors
-     */
     private function validateServices(array $services): array
     {
         $errors = [];
-
-        // Validate DHCP server configuration
-        if (isset($services['dhcpd'])) {
-            $dhcp = $services['dhcpd'];
-            if (isset($dhcp['range_start']) && isset($dhcp['range_end'])) {
-                if (!filter_var($dhcp['range_start'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-                    $errors[] = 'Invalid DHCP range start address';
-                }
-                if (!filter_var($dhcp['range_end'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-                    $errors[] = 'Invalid DHCP range end address';
-                }
+        foreach ($services as $name => $service) {
+            if (!is_array($service)) {
+                return ["Invalid configuration for service {$name}"];
+            }
+            if (array_key_exists('enabled', $service) && !is_bool($service['enabled'])) {
+                $errors[] = "Invalid enabled flag for service {$name}";
             }
         }
 
-        // Validate DNS configuration
-        if (isset($services['dns'])) {
-            $dns = $services['dns'];
-            if (isset($dns['forwarders']) && is_array($dns['forwarders'])) {
-                foreach ($dns['forwarders'] as $i => $server) {
-                    if (!filter_var($server, FILTER_VALIDATE_IP)) {
-                        $errors[] = "Invalid DNS forwarder address at index {$i}";
-                    }
-                }
+        array_push($errors, ...DhcpValidator::validate($services['dhcpd'] ?? []));
+
+        $port = $services['ssh']['port'] ?? 22;
+        if (!is_int($port) || $port < 1 || $port > 65535 || $port === 443) {
+            $errors[] = 'Choose an SSH port from 1 to 65535 other than the HTTPS port (443)';
+        }
+        $syslog = $services['syslog'] ?? [];
+        $port = $syslog['remote_port'] ?? 514;
+        $host = $syslog['remote_host'] ?? '';
+        if (!is_bool($syslog['remote_enabled'] ?? false) || !is_int($port) || $port < 1 || $port > 65535
+            || (($syslog['remote_enabled'] ?? false) && (($syslog['remote_protocol'] ?? 'udp') !== 'udp'
+                || !self::validServer($host)))) {
+            $errors[] = 'Remote syslog requires a valid host and UDP port';
+        }
+        $servers = $services['ntp']['servers'] ?? [];
+        if (!is_array($servers) || !array_is_list($servers) || count($servers) > 32
+            || count(array_filter($servers, [self::class, 'validServer'])) !== count($servers)) {
+            $errors[] = 'Invalid NTP server list';
+        }
+
+        $dns = $services['dns'] ?? [];
+        if (array_key_exists('forwarders', $dns) && !$this->validIpList($dns['forwarders'])) {
+            $errors[] = 'Invalid DNS forwarders';
+        }
+        if (array_key_exists('allow_all', $dns) && !is_bool($dns['allow_all'])) {
+            $errors[] = 'Invalid DNS access flag';
+        }
+        if (array_key_exists('interfaces', $dns)) {
+            $interfaces = $dns['interfaces'];
+            if (!is_array($interfaces) || !array_is_list($interfaces)
+                || array_filter($interfaces, fn($name) => !$this->validInterfaceName($name))) {
+                $errors[] = 'Invalid DNS interface list';
             }
         }
 
@@ -164,14 +283,35 @@ class ConfigValidator
             $errors[] = 'Firewall default policy must be drop';
         }
 
-        $acls = $firewall['acls'] ?? [];
-        if (!is_array($acls)) {
+        foreach (['acls', 'applied', 'sets', 'nat', 'rules', 'port_forwards'] as $field) {
+            if (array_key_exists($field, $firewall) && !is_array($firewall[$field])) {
+                $errors[] = "Invalid firewall.{$field} section";
+            }
+        }
+        if ($errors) {
             return $errors;
         }
 
-        foreach ($acls as $aclIndex => $acl) {
-            $aclName = is_array($acl) ? ($acl['name'] ?? (string)$aclIndex) : (string)$aclIndex;
-            $rules = is_array($acl) ? ($acl['rules'] ?? []) : [];
+        if (!empty($firewall['port_forwards'])) {
+            $nat = new \Coyote\Firewall\NftNatService();
+            foreach ($firewall['port_forwards'] as $index => $forward) {
+                if (!is_array($forward)) {
+                    $errors[] = "Invalid port forward {$index}";
+                    continue;
+                }
+                foreach ($nat->validatePortForward($forward) as $error) {
+                    $errors[] = "Port forward {$index}: {$error}";
+                }
+            }
+        }
+
+        foreach ($firewall['acls'] ?? [] as $aclIndex => $acl) {
+            if (!is_array($acl) || (isset($acl['name']) && !is_string($acl['name']))) {
+                $errors[] = "Invalid firewall ACL at {$aclIndex}";
+                continue;
+            }
+            $aclName = $acl['name'] ?? (string)$aclIndex;
+            $rules = array_key_exists('rules', $acl) ? $acl['rules'] : (is_string($aclIndex) ? $acl : []);
 
             if (!is_array($rules)) {
                 $errors[] = "Firewall ACL '{$aclName}' has invalid rules format";
@@ -184,12 +324,12 @@ class ConfigValidator
                     continue;
                 }
 
-                $action = strtolower((string)($rule['action'] ?? 'accept'));
+                $action = is_string($rule['action'] ?? 'accept') ? strtolower($rule['action'] ?? 'accept') : '';
                 if (!in_array($action, ['permit', 'deny', 'accept', 'allow', 'drop', 'reject'], true)) {
                     $errors[] = "Firewall ACL '{$aclName}' rule {$ruleIndex} has invalid action";
                 }
 
-                $protocol = strtolower((string)($rule['protocol'] ?? 'any'));
+                $protocol = is_string($rule['protocol'] ?? 'any') ? strtolower($rule['protocol'] ?? 'any') : '';
                 if (!in_array($protocol, ['any', 'all', 'tcp', 'udp', 'icmp', 'icmpv6', 'gre', 'esp', 'ah', 'sctp'], true)) {
                     $errors[] = "Firewall ACL '{$aclName}' rule {$ruleIndex} has invalid protocol";
                 }
@@ -198,7 +338,7 @@ class ConfigValidator
                 if ($ports !== null && $ports !== '') {
                     if (!in_array($protocol, ['tcp', 'udp'], true)) {
                         $errors[] = "Firewall ACL '{$aclName}' rule {$ruleIndex} uses ports with non-TCP/UDP protocol";
-                    } elseif (!$this->isValidPortSpec((string)$ports)) {
+                    } elseif (!is_scalar($ports) || !$this->isValidPortSpec((string)$ports)) {
                         $errors[] = "Firewall ACL '{$aclName}' rule {$ruleIndex} has invalid port specification";
                     }
                 }

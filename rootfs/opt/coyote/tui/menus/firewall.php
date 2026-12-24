@@ -3,7 +3,7 @@
  * Firewall configuration menu.
  */
 
-use Coyote\Firewall\FirewallManager;
+use Coyote\Firewall\NftablesService;
 use Coyote\Config\ConfigManager;
 
 /**
@@ -47,50 +47,7 @@ function firewallMenu(): void
  */
 function showFirewallStatus(): void
 {
-    clearScreen();
-    showHeader();
-    echo "Firewall Status\n";
-    echo "===============\n\n";
-
-    try {
-        $configManager = new ConfigManager();
-        $configManager->loadRunning();
-        $runningConfig = $configManager->getRunningConfig();
-        if ($runningConfig === null) {
-            $configManager->load();
-            $runningConfig = $configManager->getRunningConfig();
-        }
-
-        $manager = new FirewallManager();
-        $status = $manager->getStatus();
-
-        echo "Backend: " . ($status['backend'] ?? 'nftables') . "\n";
-        echo "Enabled: Yes (always enabled)\n";
-        echo "Default policy: drop (fixed)\n";
-        if ($runningConfig !== null) {
-            $applied = $runningConfig->get('firewall.applied', []);
-            echo "Applied ACL bindings: " . count($applied) . "\n";
-        }
-        echo "Version: " . ($status['version'] ?? 'unknown') . "\n\n";
-
-        // Connection tracking
-        $connCount = $status['connections']['count'] ?? 0;
-        $connMax = $status['connections']['max'] ?? 0;
-        echo "Connections: {$connCount} / {$connMax}\n\n";
-
-        // Show chain counts from nftables
-        exec('nft list tables 2>/dev/null', $tables);
-        if (!empty($tables)) {
-            echo "Active tables:\n";
-            foreach ($tables as $table) {
-                echo "  {$table}\n";
-            }
-        }
-    } catch (\Exception $e) {
-        showError($e->getMessage());
-    }
-
-    waitForEnter();
+    showConsoleStatus('fw-status');
 }
 
 /**
@@ -105,8 +62,7 @@ function editWebAdminHosts(): void
         echo "===============\n\n";
 
         $configManager = new ConfigManager();
-        $configManager->load();
-        $config = $configManager->getRunningConfig();
+        $config = $configManager->loadRunning() ?? $configManager->readPersistent();
 
         // Get current allowed hosts
         $allowedHosts = $config->get('services.webadmin.allowed_hosts', []);
@@ -142,13 +98,13 @@ function editWebAdminHosts(): void
                 viewAllowedHosts('Web Admin Allowed Hosts', $allowedHosts);
                 break;
             case 'add':
-                addWebAdminHost($configManager, $config, $allowedHosts);
+                addWebAdminHost($config, $allowedHosts);
                 break;
             case 'remove':
-                removeWebAdminHost($configManager, $config, $allowedHosts);
+                removeWebAdminHost($config, $allowedHosts);
                 break;
             case 'clear':
-                clearWebAdminHosts($configManager, $config);
+                clearWebAdminHosts($config);
                 break;
         }
     }
@@ -157,7 +113,7 @@ function editWebAdminHosts(): void
 /**
  * Add a web admin allowed host.
  */
-function addWebAdminHost(ConfigManager $configManager, $config, array $currentHosts): void
+function addWebAdminHost($config, array $currentHosts): void
 {
     clearScreen();
     showHeader();
@@ -197,15 +153,10 @@ function addWebAdminHost(ConfigManager $configManager, $config, array $currentHo
 
     $currentHosts[] = $host;
     $config->set('services.webadmin.allowed_hosts', $currentHosts);
-    $configManager->saveRunning();
-
-    showSuccess("Added: {$host}");
-    echo "\n";
-
-    if (confirm('Apply changes now?')) {
-        applyFirewallChanges();
+    if (confirm('Apply and save these changes?')) {
+        applyConsoleConfig($config);
     } else {
-        showInfo("Changes saved. Apply configuration to activate.");
+        showInfo("Changes cancelled. Nothing was saved.");
     }
 
     waitForEnter();
@@ -214,7 +165,7 @@ function addWebAdminHost(ConfigManager $configManager, $config, array $currentHo
 /**
  * Remove a web admin allowed host.
  */
-function removeWebAdminHost(ConfigManager $configManager, $config, array $currentHosts): void
+function removeWebAdminHost($config, array $currentHosts): void
 {
     if (empty($currentHosts)) {
         clearScreen();
@@ -247,15 +198,10 @@ function removeWebAdminHost(ConfigManager $configManager, $config, array $curren
     array_splice($currentHosts, $index, 1);
 
     $config->set('services.webadmin.allowed_hosts', $currentHosts);
-    $configManager->saveRunning();
-
-    showSuccess("Removed: {$removed}");
-    echo "\n";
-
-    if (confirm('Apply changes now?')) {
-        applyFirewallChanges();
+    if (confirm('Apply and save these changes?')) {
+        applyConsoleConfig($config);
     } else {
-        showInfo("Changes saved. Apply configuration to activate.");
+        showInfo("Changes cancelled. Nothing was saved.");
     }
 
     waitForEnter();
@@ -264,7 +210,7 @@ function removeWebAdminHost(ConfigManager $configManager, $config, array $curren
 /**
  * Clear all web admin host restrictions.
  */
-function clearWebAdminHosts(ConfigManager $configManager, $config): void
+function clearWebAdminHosts($config): void
 {
     clearScreen();
     showHeader();
@@ -276,15 +222,10 @@ function clearWebAdminHosts(ConfigManager $configManager, $config): void
 
     if (confirm("Are you sure you want to block all web admin access?")) {
         $config->set('services.webadmin.allowed_hosts', []);
-        $configManager->saveRunning();
-
-        showSuccess("All restrictions cleared.");
-        echo "\n";
-
-        if (confirm('Apply changes now?')) {
-            applyFirewallChanges();
+        if (confirm('Apply and save these changes?')) {
+            applyConsoleConfig($config);
         } else {
-            showInfo("Changes saved. Apply configuration to activate.");
+            showInfo("Changes cancelled. Nothing was saved.");
         }
     }
 
@@ -303,8 +244,7 @@ function editSshHosts(): void
         echo "================\n\n";
 
         $configManager = new ConfigManager();
-        $configManager->load();
-        $config = $configManager->getRunningConfig();
+        $config = $configManager->loadRunning() ?? $configManager->readPersistent();
 
         // Get current allowed hosts
         $allowedHosts = $config->get('services.ssh.allowed_hosts', []);
@@ -345,13 +285,13 @@ function editSshHosts(): void
                 viewAllowedHosts('SSH Allowed Hosts', $allowedHosts);
                 break;
             case 'add':
-                addSshHost($configManager, $config, $allowedHosts);
+                addSshHost($config, $allowedHosts);
                 break;
             case 'remove':
-                removeSshHost($configManager, $config, $allowedHosts);
+                removeSshHost($config, $allowedHosts);
                 break;
             case 'clear':
-                clearSshHosts($configManager, $config);
+                clearSshHosts($config);
                 break;
         }
     }
@@ -360,7 +300,7 @@ function editSshHosts(): void
 /**
  * Add an SSH allowed host.
  */
-function addSshHost(ConfigManager $configManager, $config, array $currentHosts): void
+function addSshHost($config, array $currentHosts): void
 {
     clearScreen();
     showHeader();
@@ -400,15 +340,10 @@ function addSshHost(ConfigManager $configManager, $config, array $currentHosts):
 
     $currentHosts[] = $host;
     $config->set('services.ssh.allowed_hosts', $currentHosts);
-    $configManager->saveRunning();
-
-    showSuccess("Added: {$host}");
-    echo "\n";
-
-    if (confirm('Apply changes now?')) {
-        applyFirewallChanges();
+    if (confirm('Apply and save these changes?')) {
+        applyConsoleConfig($config);
     } else {
-        showInfo("Changes saved. Apply configuration to activate.");
+        showInfo("Changes cancelled. Nothing was saved.");
     }
 
     waitForEnter();
@@ -417,7 +352,7 @@ function addSshHost(ConfigManager $configManager, $config, array $currentHosts):
 /**
  * Remove an SSH allowed host.
  */
-function removeSshHost(ConfigManager $configManager, $config, array $currentHosts): void
+function removeSshHost($config, array $currentHosts): void
 {
     if (empty($currentHosts)) {
         clearScreen();
@@ -450,15 +385,10 @@ function removeSshHost(ConfigManager $configManager, $config, array $currentHost
     array_splice($currentHosts, $index, 1);
 
     $config->set('services.ssh.allowed_hosts', $currentHosts);
-    $configManager->saveRunning();
-
-    showSuccess("Removed: {$removed}");
-    echo "\n";
-
-    if (confirm('Apply changes now?')) {
-        applyFirewallChanges();
+    if (confirm('Apply and save these changes?')) {
+        applyConsoleConfig($config);
     } else {
-        showInfo("Changes saved. Apply configuration to activate.");
+        showInfo("Changes cancelled. Nothing was saved.");
     }
 
     waitForEnter();
@@ -467,7 +397,7 @@ function removeSshHost(ConfigManager $configManager, $config, array $currentHost
 /**
  * Clear all SSH host restrictions.
  */
-function clearSshHosts(ConfigManager $configManager, $config): void
+function clearSshHosts($config): void
 {
     clearScreen();
     showHeader();
@@ -479,15 +409,10 @@ function clearSshHosts(ConfigManager $configManager, $config): void
 
     if (confirm("Are you sure you want to block all SSH access?")) {
         $config->set('services.ssh.allowed_hosts', []);
-        $configManager->saveRunning();
-
-        showSuccess("All restrictions cleared.");
-        echo "\n";
-
-        if (confirm('Apply changes now?')) {
-            applyFirewallChanges();
+        if (confirm('Apply and save these changes?')) {
+            applyConsoleConfig($config);
         } else {
-            showInfo("Changes saved. Apply configuration to activate.");
+            showInfo("Changes cancelled. Nothing was saved.");
         }
     }
 
@@ -523,14 +448,12 @@ function viewFirewallRules(): void
     echo "Current Firewall Rules (nftables)\n";
     echo "=================================\n\n";
 
-    // List all nftables rules
-    exec('nft list ruleset 2>/dev/null', $output, $result);
-
-    if ($result !== 0 || empty($output)) {
-        showInfo("No nftables rules loaded or firewall not active.");
+    $rules = (new NftablesService())->getRulesetText();
+    if ($rules === null || $rules === '') {
+        showInfo($rules === null ? "Ruleset unavailable." : "No nftables rules loaded.");
+        waitForEnter();
     } else {
-        // Paginate output
-        $lines = $output;
+        $lines = explode("\n", $rules);
         $perPage = 20;
         $total = count($lines);
         $page = 0;
@@ -580,129 +503,9 @@ function isValidCidr(string $input): bool
         if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
             return false;
         }
-        $mask = (int)$mask;
-        return $mask >= 0 && $mask <= 32;
+        return preg_match('/\A[0-9]{1,2}\z/', $mask) && (int)$mask <= 32;
     }
 
     // Plain IP address
     return filter_var($input, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
-}
-
-/**
- * Check if we're running on the local console (not SSH).
- */
-function isConsoleSession(): bool
-{
-    $tty = trim(shell_exec('tty 2>/dev/null') ?? '');
-
-    // Console sessions are /dev/tty1, /dev/tty2, etc.
-    // SSH sessions use /dev/pts/0, /dev/pts/1, etc.
-    if (preg_match('#^/dev/tty\d+$#', $tty)) {
-        return true;
-    }
-
-    // Also check for serial console
-    if (preg_match('#^/dev/ttyS\d+$#', $tty)) {
-        return true;
-    }
-
-    return false;
-}
-
-/**
- * Apply firewall configuration changes with safety rollback for SSH sessions.
- */
-function applyFirewallChanges(): void
-{
-    $isConsole = isConsoleSession();
-
-    echo "\nApplying firewall configuration...\n";
-
-    // Apply the firewall rules
-    exec('/opt/coyote/bin/firewall-apply reload 2>&1', $output, $result);
-
-    if ($result !== 0) {
-        showError("Failed to apply firewall changes.");
-        foreach ($output as $line) {
-            echo "  {$line}\n";
-        }
-        return;
-    }
-
-    showSuccess("Firewall rules applied.");
-
-    if ($isConsole) {
-        // On console - safe to save immediately
-        echo "\nSaving to persistent storage...\n";
-        $configManager = new ConfigManager();
-        // Load from running-config (RAM), not persistent - changes were saved there via saveRunning()
-        $configManager->loadRunning();
-        if ($configManager->save()) {
-            showSuccess("Configuration saved to persistent storage.");
-        } else {
-            showError("Failed to save to persistent storage.");
-        }
-    } else {
-        // SSH session - use 60-second countdown for safety
-        echo "\n\033[1;33mSSH SESSION DETECTED\033[0m\n";
-        echo "You have 60 seconds to confirm the changes work correctly.\n";
-        echo "If you lose connectivity, the firewall will automatically rollback.\n\n";
-
-        $confirmed = false;
-        $startTime = time();
-        $timeout = 60;
-
-        // Set terminal to non-blocking for countdown
-        system('stty -icanon min 0 time 0 2>/dev/null');
-
-        while ((time() - $startTime) < $timeout) {
-            $remaining = $timeout - (time() - $startTime);
-            echo "\r\033[K  Press 'y' to confirm and save, 'n' to rollback now [{$remaining}s]: ";
-
-            $char = fread(STDIN, 1);
-
-            if ($char === 'y' || $char === 'Y') {
-                $confirmed = true;
-                break;
-            } elseif ($char === 'n' || $char === 'N') {
-                break;
-            }
-
-            usleep(100000); // 100ms
-        }
-
-        // Restore terminal
-        system('stty sane 2>/dev/null');
-        echo "\n";
-
-        if ($confirmed) {
-            echo "\nSaving to persistent storage...\n";
-            $configManager = new ConfigManager();
-            // Load from running-config (RAM), not persistent - changes were saved there via saveRunning()
-            $configManager->loadRunning();
-            if ($configManager->save()) {
-                showSuccess("Configuration saved to persistent storage.");
-            } else {
-                showError("Failed to save to persistent storage.");
-            }
-        } else {
-            echo "\n\033[1;31mRolling back firewall changes...\033[0m\n";
-
-            // Rollback by reloading from persistent storage
-            exec('/opt/coyote/bin/firewall-apply rollback 2>&1', $rollbackOutput, $rollbackResult);
-
-            if ($rollbackResult === 0) {
-                showInfo("Firewall rolled back to previous configuration.");
-
-                // Also restore the running config from persistent storage
-                $configManager = new ConfigManager();
-                $configManager->load(); // This loads from persistent and writes to running
-            } else {
-                showError("Rollback failed! You may need to access the console.");
-                foreach ($rollbackOutput as $line) {
-                    echo "  {$line}\n";
-                }
-            }
-        }
-    }
 }

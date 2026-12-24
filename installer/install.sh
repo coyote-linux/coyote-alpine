@@ -10,32 +10,31 @@
 DIALOG=${DIALOG:-dialog}
 DIALOG_OK=0
 DIALOG_CANCEL=1
-DIALOG_ESC=255
-
-# Detect version from firmware
-detect_version() {
-    local version_file="/mnt/boot/firmware/version"
-    if [ -f "$version_file" ]; then
-        cat "$version_file"
-    else
-        echo "4.0"
-    fi
-}
-
-COYOTE_VERSION=$(detect_version)
-BACKTITLE="Coyote Linux $COYOTE_VERSION - Installation Wizard"
-
-# Temp file for dialog output
-DIALOG_TEMP=$(mktemp)
-trap "rm -f $DIALOG_TEMP" EXIT
 
 # Installation paths
 BOOT_MEDIA="${BOOT_MEDIA:-/mnt/boot}"
-FIRMWARE_SRC="${BOOT_MEDIA}/firmware/current.squashfs"
+FIRMWARE_SRC="$BOOT_MEDIA/firmware/current.squashfs"
+SYS=/sys
+MOUNTINFO=/proc/self/mountinfo
+SWAPS=/proc/swaps
+VERIFY_ARTIFACT=/bin/verify-artifact
 
 MIN_BOOT_PARTITION_SIZE_MIB=512
+# Leave room for a journaled ext4 filesystem even on the smallest target.
+MIN_CONFIG_SIZE_MIB=64
 BOOT_PARTITION_SIZE_MIB=4096
 BOOT_PARTITION_LABEL="4GB"
+
+setup_installer() {
+    local version
+    version=$(cat "$BOOT_MEDIA/firmware/version" 2>/dev/null) || version=4.0
+    BACKTITLE="Coyote Linux $version - Installation Wizard"
+    WORK_DIR=$(mktemp -d /tmp/coyote-install.XXXXXX) || return 1
+    DIALOG_TEMP="$WORK_DIR/selection"
+    INSTALL_LOG="$WORK_DIR/installer.log"
+    mkdir "$WORK_DIR/probe" "$WORK_DIR/boot" "$WORK_DIR/config" || return 1
+    : > "$INSTALL_LOG"
+}
 
 load_build_config() {
     local config_file="/etc/coyote/build-config"
@@ -63,103 +62,98 @@ load_build_config() {
 # Upgrade mode flag
 UPGRADE_MODE=0
 
-# Firmware signature status
-FIRMWARE_SIGNED=0
-FIRMWARE_SIG_VALID=0
-
 #
 # Dialog helper functions
 #
 
 # Show an error message
 msg_error() {
-    $DIALOG --backtitle "$BACKTITLE" \
+    "$DIALOG" --backtitle "$BACKTITLE" \
         --title "Error" \
-        --msgbox "$1" 8 50
+        --msgbox "$1" 10 65
 }
 
 # Show an info message
 msg_info() {
-    $DIALOG --backtitle "$BACKTITLE" \
+    "$DIALOG" --backtitle "$BACKTITLE" \
         --title "$1" \
         --msgbox "$2" 10 60
 }
 
 # Show a yes/no question, returns 0 for yes
 ask_yesno() {
-    $DIALOG --backtitle "$BACKTITLE" \
+    "$DIALOG" --backtitle "$BACKTITLE" \
         --title "$1" \
         --yesno "$2" 10 60
 }
 
-# Show progress gauge
-# Usage: show_progress "title" "text" percent
-show_progress() {
-    echo "$3" | $DIALOG --backtitle "$BACKTITLE" \
-        --title "$1" \
-        --gauge "$2" 8 60 0
+# The pipeline exit code only tells us whether dialog succeeded. Record the
+# worker result separately. An interrupted worker leaves no success status.
+run_worker() {
+    local title="$1" result="$WORK_DIR/result"
+    shift
+    : > "$result" || return 1
+    (
+        trap 'exit 1' HUP INT TERM PIPE
+        "$@"
+        printf '%s\n' "$?" > "$result"
+    ) 3>&1 >> "$INSTALL_LOG" 2>&1 | "$DIALOG" --backtitle "$BACKTITLE" \
+        --title "$title" --gauge "Initializing..." 8 60 0 || return 1
+    [ "$(cat "$result")" = 0 ]
 }
 
-# Update progress gauge (pipe percentages to this)
-# Usage: command | progress_gauge "title" "text"
-progress_gauge() {
-    $DIALOG --backtitle "$BACKTITLE" \
-        --title "$1" \
-        --gauge "$2" 8 60 0
+progress() {
+    printf '%s\n' "$2"
+    printf 'XXX\n%s\n%s\nXXX\n' "$1" "$2" >&3 || exit 1
+}
+
+report_failure() {
+    msg_error "$1\n\nDetails in $INSTALL_LOG"
 }
 
 #
-# Firmware verification
+# Installer media verification
 #
 
-verify_firmware_source() {
-    local firmware="$FIRMWARE_SRC"
-    local sigfile="${firmware}.sig"
-    local pubkey="/etc/coyote/keys/firmware-signing.pub"
-
-    # Check if signature file exists
-    if [ ! -f "$sigfile" ]; then
-        FIRMWARE_SIGNED=0
-        FIRMWARE_SIG_VALID=0
-        return 0
-    fi
-
-    FIRMWARE_SIGNED=1
-
-    # Check if public key exists
-    if [ ! -f "$pubkey" ]; then
-        FIRMWARE_SIG_VALID=0
-        return 0
-    fi
-
-    # Verify signature
-    if command -v openssl >/dev/null 2>&1; then
-        if openssl pkeyutl -verify \
-            -pubin -inkey "$pubkey" \
-            -rawin \
-            -in "$firmware" \
-            -sigfile "$sigfile" >/dev/null 2>&1; then
-            FIRMWARE_SIG_VALID=1
-        else
-            FIRMWARE_SIG_VALID=0
+select_modules() {
+    local dir
+    for dir in "$BOOT_MEDIA/boot/syslinux" "$BOOT_MEDIA/boot/isolinux"; do
+        if [ -s "$dir/ldlinux.c32" ] && [ -s "$dir/menu.c32" ] && [ -s "$dir/libutil.c32" ]; then
+            MODULE_DIR="$dir"
+            return 0
         fi
-    else
-        FIRMWARE_SIG_VALID=0
-    fi
-
-    return 0
+    done
+    echo "Missing required Syslinux modules on installation media" >&2
+    return 1
 }
 
-get_firmware_status() {
-    if [ "$FIRMWARE_SIGNED" = "1" ]; then
-        if [ "$FIRMWARE_SIG_VALID" = "1" ]; then
-            echo "Signed and verified"
-        else
-            echo "SIGNATURE INVALID!"
+find_mbr() {
+    local file
+    for file in /usr/share/syslinux/mbr.bin /usr/lib/syslinux/bios/mbr.bin /usr/lib/syslinux/mbr.bin; do
+        if [ -f "$file" ] && [ "$(stat -c %s "$file")" = 440 ]; then
+            MBR_BIN="$file"
+            return 0
         fi
-    else
-        echo "Unsigned"
+    done
+    echo "Missing 440-byte Syslinux MBR" >&2
+    return 1
+}
+
+verify_media() {
+    local file bytes
+    if [ ! -r /lib/firmware.sh ]; then
+        echo "Missing firmware verification library" >&2
+        return 1
     fi
+    # Allow for FAT metadata, Syslinux and the small sidecars.
+    BOOT_BYTES=$((16 * 1024 * 1024))
+    select_modules || return 1
+    for file in "$BOOT_MEDIA/boot/vmlinuz" "$BOOT_MEDIA/boot/initramfs-system.gz" "$FIRMWARE_SRC"; do
+        "$VERIFY_ARTIFACT" "$file" || return 1
+        bytes=$(stat -c %s "$file") || return 1
+        BOOT_BYTES=$((BOOT_BYTES + bytes))
+    done
+    "$VERIFY_ARTIFACT" "$BOOT_MEDIA/boot/initramfs.gz"
 }
 
 #
@@ -168,7 +162,8 @@ get_firmware_status() {
 
 load_network_modules() {
     # Suppress kernel messages
-    local saved_printk=$(cat /proc/sys/kernel/printk 2>/dev/null)
+    local saved_printk
+    saved_printk=$(cat /proc/sys/kernel/printk 2>/dev/null)
     echo "1 1 1 1" > /proc/sys/kernel/printk 2>/dev/null
 
     # Load common NIC drivers
@@ -200,50 +195,35 @@ load_network_modules() {
 
 # Select network interface using dialog menu
 select_network_interface() {
-    local menu_args=""
-    local count=0
+    local name mac driver state iface
+    set --
 
     for iface in /sys/class/net/*; do
         [ -d "$iface" ] || continue
-        local name=$(basename "$iface")
-        [ "$name" = "lo" ] && continue
+        name=${iface##*/}
         case "$name" in
-            veth*|docker*|br-*|virbr*) continue ;;
+            lo|veth*|docker*|br-*|virbr*) continue ;;
         esac
-
-        local mac=$(cat "$iface/address" 2>/dev/null)
-        local driver=""
+        mac=$(cat "$iface/address" 2>/dev/null)
+        driver=""
         if [ -L "$iface/device/driver" ]; then
-            driver=$(basename $(readlink "$iface/device/driver"))
+            driver=$(readlink "$iface/device/driver")
+            driver=${driver##*/}
         fi
-        local state=$(cat "$iface/operstate" 2>/dev/null)
-
-        # Build menu args with proper quoting for spaces
-        menu_args="$menu_args \"$name\" \"$mac ($driver) [$state]\""
-        count=$((count + 1))
+        state=$(cat "$iface/operstate" 2>/dev/null)
+        set -- "$@" "$name" "$mac ($driver) [$state]"
     done
 
-    if [ $count -eq 0 ]; then
+    if [ "$#" -eq 0 ]; then
         msg_error "No network interfaces detected!\n\nCoyote Linux requires at least one network interface."
         return 1
     fi
-
-    eval "$DIALOG --backtitle \"$BACKTITLE\" \
-        --title \"Select Network Interface\" \
-        --menu \"Choose the interface for initial configuration:\" 15 70 6 \
-        $menu_args" 2>$DIALOG_TEMP
-
-    local ret=$?
-    if [ $ret -ne $DIALOG_OK ]; then
-        return 1
-    fi
-
-    NET_INTERFACE=$(cat $DIALOG_TEMP)
-
-    # Get MAC address
-    NET_MAC=$(cat /sys/class/net/$NET_INTERFACE/address 2>/dev/null)
-
-    return 0
+    "$DIALOG" --backtitle "$BACKTITLE" \
+        --title "Select Network Interface" \
+        --menu "Choose the interface for initial configuration:" 15 70 6 \
+        "$@" 2>"$DIALOG_TEMP" || return 1
+    NET_INTERFACE=$(cat "$DIALOG_TEMP") || return 1
+    NET_MAC=$(cat "/sys/class/net/$NET_INTERFACE/address" 2>/dev/null)
 }
 
 #
@@ -257,6 +237,8 @@ validate_cidr() {
     local prefix="${cidr#*/}"
     [ "$prefix" -ge 1 ] 2>/dev/null && [ "$prefix" -le 32 ] || return 1
     local IFS='.'
+    # Split the validated address at dots.
+    # shellcheck disable=SC2086
     set -- $ip
     [ $# -eq 4 ] || return 1
     for octet in "$@"; do
@@ -270,6 +252,8 @@ validate_ip() {
     [ -z "$ip" ] && return 0  # Empty is OK (optional fields)
     echo "$ip" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || return 1
     local IFS='.'
+    # Split the validated address at dots.
+    # shellcheck disable=SC2086
     set -- $ip
     [ $# -eq 4 ] || return 1
     for octet in "$@"; do
@@ -301,19 +285,19 @@ configure_network() {
     fi
 
     # Ask user to choose between DHCP and Static IP
-    $DIALOG --backtitle "$BACKTITLE" \
+    "$DIALOG" --backtitle "$BACKTITLE" \
         --title "Network Configuration Method" \
         --menu "How should $NET_INTERFACE obtain its IP address?" 12 60 2 \
         "dhcp"   "Automatic (DHCP) - recommended for most setups" \
         "static" "Manual (Static IP) - for servers and fixed addresses" \
-        2>$DIALOG_TEMP
+        2>"$DIALOG_TEMP"
 
     local ret=$?
     if [ $ret -ne $DIALOG_OK ]; then
         return 1
     fi
 
-    NET_TYPE=$(cat $DIALOG_TEMP)
+    NET_TYPE=$(cat "$DIALOG_TEMP")
 
     local default_hostname="coyote"
     local default_domain="local.lan"
@@ -321,20 +305,20 @@ configure_network() {
     if [ "$NET_TYPE" = "dhcp" ]; then
         # DHCP configuration - just need hostname
         while true; do
-            $DIALOG --backtitle "$BACKTITLE" \
+            "$DIALOG" --backtitle "$BACKTITLE" \
                 --title "DHCP Configuration for $NET_INTERFACE" \
                 --form "Enter system identification:" 12 70 2 \
                 "Hostname:"      1 1 "$default_hostname" 1 18 30 63 \
                 "Search Domain:" 2 1 "$default_domain" 2 18 30 255 \
-                2>$DIALOG_TEMP
+                2>"$DIALOG_TEMP"
 
             ret=$?
             if [ $ret -ne $DIALOG_OK ]; then
                 return 1
             fi
 
-            NET_HOSTNAME=$(sed -n '1p' $DIALOG_TEMP)
-            NET_DOMAIN=$(sed -n '2p' $DIALOG_TEMP)
+            NET_HOSTNAME=$(sed -n '1p' "$DIALOG_TEMP")
+            NET_DOMAIN=$(sed -n '2p' "$DIALOG_TEMP")
 
             [ -z "$NET_HOSTNAME" ] && NET_HOSTNAME="$default_hostname"
             [ -z "$NET_DOMAIN" ] && NET_DOMAIN="$default_domain"
@@ -348,7 +332,7 @@ configure_network() {
             fi
 
             if [ -n "$errors" ]; then
-                $DIALOG --backtitle "$BACKTITLE" \
+                "$DIALOG" --backtitle "$BACKTITLE" \
                     --title "Validation Error" \
                     --msgbox "$errors" 10 50
                 continue
@@ -363,7 +347,7 @@ configure_network() {
         NET_DNS2=""
 
         # Confirm DHCP configuration
-        $DIALOG --backtitle "$BACKTITLE" \
+        "$DIALOG" --backtitle "$BACKTITLE" \
             --title "Confirm Network Configuration" \
             --yesno "Interface:      $NET_INTERFACE ($NET_MAC)
 Configuration:  DHCP (automatic)
@@ -383,7 +367,7 @@ Is this configuration correct?" 14 65
     local default_dns="1.1.1.1"
 
     while true; do
-        $DIALOG --backtitle "$BACKTITLE" \
+        "$DIALOG" --backtitle "$BACKTITLE" \
             --title "Static IP Configuration for $NET_INTERFACE" \
             --form "Enter network settings (Tab to move between fields):" 18 70 6 \
             "IP Address (CIDR):" 1 1 "$default_ip" 1 22 20 20 \
@@ -392,7 +376,7 @@ Is this configuration correct?" 14 65
             "Secondary DNS:"     4 1 "" 4 22 20 20 \
             "Hostname:"          5 1 "$default_hostname" 5 22 20 63 \
             "Search Domain:"     6 1 "$default_domain" 6 22 30 255 \
-            2>$DIALOG_TEMP
+            2>"$DIALOG_TEMP"
 
         ret=$?
         if [ $ret -ne $DIALOG_OK ]; then
@@ -400,12 +384,12 @@ Is this configuration correct?" 14 65
         fi
 
         # Parse form output (one field per line)
-        NET_IP_CIDR=$(sed -n '1p' $DIALOG_TEMP)
-        NET_GATEWAY=$(sed -n '2p' $DIALOG_TEMP)
-        NET_DNS1=$(sed -n '3p' $DIALOG_TEMP)
-        NET_DNS2=$(sed -n '4p' $DIALOG_TEMP)
-        NET_HOSTNAME=$(sed -n '5p' $DIALOG_TEMP)
-        NET_DOMAIN=$(sed -n '6p' $DIALOG_TEMP)
+        NET_IP_CIDR=$(sed -n '1p' "$DIALOG_TEMP")
+        NET_GATEWAY=$(sed -n '2p' "$DIALOG_TEMP")
+        NET_DNS1=$(sed -n '3p' "$DIALOG_TEMP")
+        NET_DNS2=$(sed -n '4p' "$DIALOG_TEMP")
+        NET_HOSTNAME=$(sed -n '5p' "$DIALOG_TEMP")
+        NET_DOMAIN=$(sed -n '6p' "$DIALOG_TEMP")
 
         # Apply defaults for empty required fields
         [ -z "$NET_IP_CIDR" ] && NET_IP_CIDR="$default_ip"
@@ -441,7 +425,7 @@ Is this configuration correct?" 14 65
         fi
 
         if [ -n "$errors" ]; then
-            $DIALOG --backtitle "$BACKTITLE" \
+            "$DIALOG" --backtitle "$BACKTITLE" \
                 --title "Validation Error" \
                 --msgbox "$errors" 12 60
             continue
@@ -455,7 +439,7 @@ Is this configuration correct?" 14 65
     local dns2_display=""
     [ -n "$NET_DNS2" ] && dns2_display=", $NET_DNS2"
 
-    $DIALOG --backtitle "$BACKTITLE" \
+    "$DIALOG" --backtitle "$BACKTITLE" \
         --title "Confirm Network Configuration" \
         --yesno "Interface:      $NET_INTERFACE ($NET_MAC)
 IP Address:     $NET_IP_CIDR
@@ -473,151 +457,170 @@ Is this configuration correct?" 14 60
 # Disk operations
 #
 
+# Compare the device node with sysfs, including after hotplug.
+matches_node() {
+    local number
+    [ -b "$1" ] || return 1
+    number=$(cat "$2/dev") || return 1
+    [ "$(stat -c '%t:%T' "$1")" = "$(printf '%x:%x' "${number%:*}" "${number#*:}")" ]
+}
 
-check_existing_installation() {
-    local disk="$1"
-    local boot_part
-
-    case "$disk" in
-        /dev/nvme*) boot_part="${disk}p1" ;;
-        *) boot_part="${disk}1" ;;
-    esac
-
-    [ -b "$boot_part" ] || return 1
-
-    local tmp_mount="/tmp/check_install"
-    mkdir -p "$tmp_mount"
-
-    if mount -t vfat -o ro "$boot_part" "$tmp_mount" >/dev/null 2>&1; then
-        if [ -f "$tmp_mount/coyote.marker" ]; then
-            local marker_content=$(cat "$tmp_mount/coyote.marker" 2>/dev/null)
-            umount "$tmp_mount" >/dev/null 2>&1
-            rmdir "$tmp_mount" >/dev/null 2>&1
-            [ "$marker_content" = "COYOTE_BOOT" ] && return 0
-        else
-            umount "$tmp_mount" >/dev/null 2>&1
-        fi
+# Resolve partitions via sysfs. Stripping digits would turn nvme0n1p1
+# into nvme0n1p and would also damage whole-disk names ending in digits.
+installer_disk() {
+    local node path number
+    [ -n "${INSTALLER_MEDIA:-}" ] || return 1
+    node=$(readlink -f "$INSTALLER_MEDIA") || return 1
+    path=$(readlink -f "$SYS/class/block/${node##*/}") || return 1
+    matches_node "$node" "$path" || return 1
+    number=$(cat "$path/dev") || return 1
+    # The exported device must still back the actual installation mount.
+    awk -v id="$number" -v mount="$BOOT_MEDIA" '
+        $5 == mount { found = ($3 == id) }
+        END { exit !found }
+    ' "$MOUNTINFO" || return 1
+    if [ -f "$path/partition" ]; then
+        path=${path%/*}
     fi
+    [ -d "$SYS/block/${path##*/}" ] || return 1
+    printf '/dev/%s\n' "${path##*/}"
+}
 
-    rmdir "$tmp_mount" >/dev/null 2>&1
+unused_device() {
+    local path="$1" holder number node
+    [ "$(cat "$path/ro")" = 0 ] || return 1
+    for holder in "$path"/holders/*; do
+        [ ! -e "$holder" ] || return 1
+    done
+    number=$(cat "$path/dev") || return 1
+    node="/dev/${path##*/}"
+    awk -v id="$number" -v dev="$node" '
+        $3 == id || $(NF-1) == dev { exit 1 }
+    ' "$MOUNTINFO" || return 1
+    if [ -e "$SWAPS" ]; then
+        awk -v dev="$node" '$1 == dev { exit 1 }' "$SWAPS" || return 1
+    fi
+}
+
+# The disk sequence distinguishes replacement drives even when the kernel
+# reuses the device name, major/minor numbers and capacity.
+disk_identity() {
+    local disk="$1" path part source seq size
+    path="$SYS/block/${disk##*/}"
+    [ "$disk" = "/dev/${disk##*/}" ] || return 1
+    [ -d "$path" ] && matches_node "$disk" "$path" || return 1
+    source=$(installer_disk) || return 1
+    [ "$disk" != "$source" ] || return 1
+    unused_device "$path" || return 1
+    for part in "$path"/*/partition; do
+        [ -f "$part" ] || continue
+        unused_device "${part%/*}" || return 1
+    done
+    seq=$(cat "$path/diskseq") || return 1
+    size=$(cat "$path/size") || return 1
+    # Linux reports size in 512-byte sectors. Leave the first MiB for
+    # alignment and reject disks beyond the addressable MBR layout.
+    [ "$seq" -gt 0 ] && [ "$size" -ge "$(((1 + BOOT_PARTITION_SIZE_MIB + MIN_CONFIG_SIZE_MIB) * 2048))" ] &&
+        [ "$size" -le 4294967296 ] || return 1
+    printf '%s:%s:%s\n' "$disk" "$seq" "$size"
+}
+
+check_target() {
+    local identity
+    identity=$(disk_identity "$TARGET_DISK") && [ "$identity" = "$TARGET_ID" ] && return 0
+    echo "Selected device $TARGET_DISK changed, is busy, or is no longer safe" >&2
     return 1
 }
 
-
-select_disk() {
-    local menu_args=""
-    local count=0
-    local boot_disk=""
-
-    if [ -n "$BOOT_MEDIA_DEV" ]; then
-        boot_disk=$(echo "$BOOT_MEDIA_DEV" | sed 's/[0-9]*$//')
-    fi
-
-    for disk in /dev/sd? /dev/nvme?n? /dev/vd?; do
-        [ -b "$disk" ] || continue
-        [ "$disk" = "$boot_disk" ] && continue
-        case "$disk" in
-            /dev/sr*) continue ;;
-        esac
-
-        local size_sectors=$(cat /sys/block/$(basename $disk)/size 2>/dev/null)
-        if [ -n "$size_sectors" ] && [ "$size_sectors" -gt 0 ]; then
-            local size_gb=$((size_sectors * 512 / 1024 / 1024 / 1024))
-            menu_args="$menu_args \"$disk\" \"${size_gb}GB\""
-            count=$((count + 1))
-        fi
-    done
-
-    if [ $count -eq 0 ]; then
-        msg_error "No suitable disks found for installation.\n\nMake sure you have a disk attached (other than the installer media)."
-        return 1
-    fi
-
-    eval "$DIALOG --backtitle \"$BACKTITLE\" \
-        --title \"Select Target Disk\" \
-        --menu \"Choose the disk for installation:\n\nWARNING: All data on the selected disk will be erased!\" 15 60 6 \
-        $menu_args" 2>$DIALOG_TEMP
-
-    local ret=$?
-    if [ $ret -ne $DIALOG_OK ]; then
-        return 1
-    fi
-
-    TARGET_DISK=$(cat $DIALOG_TEMP)
-    local size_sectors=$(cat /sys/block/$(basename $TARGET_DISK)/size 2>/dev/null)
-    TARGET_SIZE="$((size_sectors * 512 / 1024 / 1024 / 1024))GB"
-
-    return 0
+partition_prefix() {
+    case "$1" in
+        /dev/nvme*) printf '%sp' "$1" ;;
+        *) printf '%s' "$1" ;;
+    esac
 }
 
-select_upgrade_disk() {
-    local menu_args=""
-    local count=0
-    local boot_disk=""
+has_partitions() {
+    local prefix path
+    prefix=$(partition_prefix "$1")
+    path="$SYS/block/${1##*/}"
+    matches_node "${prefix}1" "$path/${prefix##*/}1" &&
+        matches_node "${prefix}2" "$path/${prefix##*/}2"
+}
 
-    if [ -n "$BOOT_MEDIA_DEV" ]; then
-        boot_disk=$(echo "$BOOT_MEDIA_DEV" | sed 's/[0-9]*$//')
+check_existing_installation() {
+    local marker part
+    has_partitions "$1" || return 1
+    part="$(partition_prefix "$1")1"
+    mount -t vfat -o ro "$part" "$WORK_DIR/probe" || return 1
+    marker=$(cat "$WORK_DIR/probe/coyote.marker" 2>/dev/null) || marker=""
+    umount "$WORK_DIR/probe" || return 1
+    [ "$marker" = COYOTE_BOOT ]
+}
+
+candidate_disks() {
+    local path
+    for path in "$SYS"/block/sd* "$SYS"/block/vd* "$SYS"/block/nvme*n*; do
+        [ -d "$path" ] && printf '/dev/%s\n' "${path##*/}"
+    done
+}
+
+has_upgradeable_disks() {
+    local disk
+    for disk in $(candidate_disks); do
+        disk_identity "$disk" >/dev/null || continue
+        check_existing_installation "$disk" && return 0
+    done
+    return 1
+}
+
+select_disk() {
+    local title prompt disk identity choices="" size prefix
+    title="Select Target Disk"
+    prompt="Choose a disk. All data on that disk will be erased!"
+    if [ "$UPGRADE_MODE" = 1 ]; then
+        title="Select Disk to Upgrade"
+        prompt="Choose an existing Coyote installation to upgrade."
     fi
 
-    for disk in /dev/sd? /dev/nvme?n? /dev/vd?; do
-        [ -b "$disk" ] || continue
-        [ "$disk" = "$boot_disk" ] && continue
-        case "$disk" in
-            /dev/sr*) continue ;;
-        esac
-
-        if check_existing_installation "$disk"; then
-            local size_sectors=$(cat /sys/block/$(basename $disk)/size 2>/dev/null)
-            if [ -n "$size_sectors" ] && [ "$size_sectors" -gt 0 ]; then
-                local size_gb=$((size_sectors * 512 / 1024 / 1024 / 1024))
-                menu_args="$menu_args \"$disk\" \"${size_gb}GB (Coyote installed)\""
-                count=$((count + 1))
-            fi
+    # Pressing Enter on the default row never selects a disk.
+    set -- back "Return to the main menu"
+    for disk in $(candidate_disks); do
+        identity=$(disk_identity "$disk") || continue
+        if [ "$UPGRADE_MODE" = 1 ]; then
+            check_existing_installation "$disk" >> "$INSTALL_LOG" 2>&1 || continue
         fi
+        choices="$choices $identity"
+        size=${identity##*:}
+        set -- "$@" "$disk" "$((size / 2048)) MiB"
     done
 
-    if [ $count -eq 0 ]; then
-        msg_error "No existing Coyote Linux installations found."
+    if [ -z "$choices" ]; then
+        msg_error "No eligible disks. Use an idle, writable disk other than the installer, at least $((1 + BOOT_PARTITION_SIZE_MIB + MIN_CONFIG_SIZE_MIB)) MiB."
         return 1
     fi
-
-    eval "$DIALOG --backtitle \"$BACKTITLE\" \
-        --title \"Select Disk to Upgrade\" \
-        --menu \"Choose an existing Coyote installation to upgrade:\" 15 60 6 \
-        $menu_args" 2>$DIALOG_TEMP
-
-    local ret=$?
-    if [ $ret -ne $DIALOG_OK ]; then
-        return 1
-    fi
-
-    TARGET_DISK=$(cat $DIALOG_TEMP)
-    local size_sectors=$(cat /sys/block/$(basename $TARGET_DISK)/size 2>/dev/null)
-    TARGET_SIZE="$((size_sectors * 512 / 1024 / 1024 / 1024))GB"
-
-    case "$TARGET_DISK" in
-        /dev/nvme*)
-            BOOT_PART="${TARGET_DISK}p1"
-            CONFIG_PART="${TARGET_DISK}p2"
-            ;;
-        *)
-            BOOT_PART="${TARGET_DISK}1"
-            CONFIG_PART="${TARGET_DISK}2"
-            ;;
+    "$DIALOG" --backtitle "$BACKTITLE" --title "$title" \
+        --menu "$prompt" 15 65 6 "$@" 2>"$DIALOG_TEMP" || return 1
+    TARGET_DISK=$(cat "$DIALOG_TEMP") || return 1
+    [ "$TARGET_DISK" != back ] || return 1
+    TARGET_ID=$(disk_identity "$TARGET_DISK") || return 1
+    case "$choices " in
+        *" $TARGET_ID "*) ;;
+        *) return 1 ;;
     esac
-
-    return 0
+    size=${TARGET_ID##*:}
+    TARGET_SIZE="$((size / 2048)) MiB"
+    prefix=$(partition_prefix "$TARGET_DISK")
+    BOOT_PART="${prefix}1"
+    CONFIG_PART="${prefix}2"
 }
 
 confirm_install() {
-    local fw_status=$(get_firmware_status)
-
-    $DIALOG --backtitle "$BACKTITLE" \
-        --title "Confirm Installation" \
+    "$DIALOG" --backtitle "$BACKTITLE" \
+        --defaultno --title "Confirm Installation" \
         --yesno "WARNING: All data on $TARGET_DISK will be destroyed!
 
 Target Disk:  $TARGET_DISK ($TARGET_SIZE)
-Firmware:     $fw_status
+Firmware:     Signed and verified
 
 The installer will:
   1. Create a new partition table
@@ -631,12 +634,10 @@ Do you want to proceed?" 18 65
 }
 
 confirm_upgrade() {
-    local fw_status=$(get_firmware_status)
-
-    $DIALOG --backtitle "$BACKTITLE" \
-        --title "Confirm Upgrade" \
+    "$DIALOG" --backtitle "$BACKTITLE" \
+        --defaultno --title "Confirm Upgrade" \
         --yesno "Target Disk:  $TARGET_DISK ($TARGET_SIZE)
-Firmware:     $fw_status
+Firmware:     Signed and verified
 
 The upgrade will:
   1. Backup the existing firmware (as previous.squashfs)
@@ -650,136 +651,85 @@ Do you want to proceed?" 16 65
     return $?
 }
 
+# The partition nodes may predate the new table. Check both extents before
+# invoking either formatter, not just the appearance of the first node.
+check_layout() {
+    local boot="$SYS/class/block/${BOOT_PART##*/}" config="$SYS/class/block/${CONFIG_PART##*/}"
+    has_partitions "$TARGET_DISK" &&
+        [ "$(cat "$boot/start")" = 2048 ] &&
+        [ "$(cat "$boot/size")" = "$((BOOT_PARTITION_SIZE_MIB * 2048))" ] &&
+        [ "$(cat "$config/start")" = "$(((1 + BOOT_PARTITION_SIZE_MIB) * 2048))" ] &&
+        [ "$(cat "$config/size")" -ge "$((MIN_CONFIG_SIZE_MIB * 2048))" ]
+}
+
+# parted reopens the device by name for each operation.
+edit_partition_table() {
+    check_target && parted -s "$TARGET_DISK" "$@"
+}
+
 partition_disk() {
-    (
-        local boot_end_mib=$((BOOT_PARTITION_SIZE_MIB + 1))
-
-        echo "10"; echo "Creating partition table..."
-        umount ${TARGET_DISK}* >/dev/null 2>&1 || true
-        parted -s "$TARGET_DISK" mklabel msdos >/dev/null 2>&1 || exit 1
-
-        echo "30"; echo "Creating boot partition (${BOOT_PARTITION_LABEL})..."
-        parted -s "$TARGET_DISK" mkpart primary fat32 1MiB "${boot_end_mib}MiB" >/dev/null 2>&1 || exit 1
-        parted -s "$TARGET_DISK" set 1 boot on >/dev/null 2>&1
-
-        echo "50"; echo "Creating config partition..."
-        parted -s "$TARGET_DISK" mkpart primary ext4 "${boot_end_mib}MiB" 100% >/dev/null 2>&1 || exit 1
-
-        echo "70"; echo "Waiting for partitions..."
-        partprobe "$TARGET_DISK" >/dev/null 2>&1 || blockdev --rereadpt "$TARGET_DISK" >/dev/null 2>&1 || true
-        [ -x /sbin/mdev ] && mdev -s >/dev/null 2>&1
-
-        # Determine partition names
-        case "$TARGET_DISK" in
-            /dev/nvme*)
-                BOOT_PART="${TARGET_DISK}p1"
-                CONFIG_PART="${TARGET_DISK}p2"
-                ;;
-            *)
-                BOOT_PART="${TARGET_DISK}1"
-                CONFIG_PART="${TARGET_DISK}2"
-                ;;
-        esac
-
-        # Wait for partitions
-        local tries=0
-        while [ ! -b "$BOOT_PART" ] && [ $tries -lt 10 ]; do
-            [ -x /sbin/mdev ] && mdev -s >/dev/null 2>&1
-            sleep 1
-            tries=$((tries + 1))
-        done
-
-        echo "100"; echo "Partitioning complete"
-    ) | $DIALOG --backtitle "$BACKTITLE" \
-        --title "Partitioning Disk" \
-        --gauge "Initializing..." 8 60 0
-
-    # Set partition names again (subshell doesn't export)
-    case "$TARGET_DISK" in
-        /dev/nvme*)
-            BOOT_PART="${TARGET_DISK}p1"
-            CONFIG_PART="${TARGET_DISK}p2"
-            ;;
-        *)
-            BOOT_PART="${TARGET_DISK}1"
-            CONFIG_PART="${TARGET_DISK}2"
-            ;;
-    esac
-
-    if [ ! -b "$BOOT_PART" ]; then
-        msg_error "Partition device $BOOT_PART did not appear"
+    local boot_end_mib=$((BOOT_PARTITION_SIZE_MIB + 1)) tries=0 tool
+    progress 5 "Checking installation media and disk..."
+    verify_media && find_mbr || return 1
+    for tool in parted mkfs.vfat mkfs.ext4 syslinux dd; do
+        command -v "$tool" || return 1
+    done
+    if [ "$BOOT_BYTES" -gt "$((BOOT_PARTITION_SIZE_MIB * 1024 * 1024))" ]; then
+        echo "Release is too large for the boot partition" >&2
         return 1
     fi
 
-    return 0
+    progress 10 "Creating partition table..."
+    edit_partition_table mklabel msdos || return 1
+    progress 30 "Creating boot partition ($BOOT_PARTITION_LABEL)..."
+    edit_partition_table mkpart primary fat32 1MiB "${boot_end_mib}MiB" || return 1
+    edit_partition_table set 1 boot on || return 1
+    progress 50 "Creating config partition..."
+    edit_partition_table mkpart primary ext4 "${boot_end_mib}MiB" 100% || return 1
+
+    progress 70 "Waiting for both partitions..."
+    partprobe "$TARGET_DISK" || blockdev --rereadpt "$TARGET_DISK" || return 1
+    while ! check_layout; do
+        [ "$tries" -lt 10 ] || return 1
+        if [ -x /sbin/mdev ]; then mdev -s; fi
+        sleep 1
+        tries=$((tries + 1))
+    done
+    progress 100 "Partition table ready"
 }
 
 format_partitions() {
-    (
-        echo "20"; echo "Formatting boot partition (FAT32)..."
-        mkfs.vfat -F 32 -n COYOTE "$BOOT_PART" >/dev/null 2>&1 || exit 1
+    progress 20 "Formatting boot partition (FAT32)..."
+    check_target && check_layout || return 1
+    mkfs.vfat -F 32 -n COYOTE "$BOOT_PART" || return 1
 
-        echo "70"; echo "Formatting config partition (ext4)..."
-        mkfs.ext4 -F -L COYOTE_CFG -q "$CONFIG_PART" >/dev/null 2>&1 || exit 1
-
-        echo "100"; echo "Formatting complete"
-    ) | $DIALOG --backtitle "$BACKTITLE" \
-        --title "Formatting Partitions" \
-        --gauge "Initializing..." 8 60 0
-
-    return $?
+    progress 70 "Formatting config partition (ext4)..."
+    check_target && check_layout || return 1
+    mkfs.ext4 -F -L COYOTE_CFG -q "$CONFIG_PART" || return 1
+    progress 100 "Filesystems ready"
 }
 
-install_system() {
-    local target_boot="/tmp/target_boot"
-    local target_config="/tmp/target_config"
+copy_artifact() {
+    local suffix
+    for suffix in '' .sha256 .sig; do
+        cp "$1$suffix" "$2$suffix" || return 1
+    done
+}
 
-    mkdir -p "$target_boot" "$target_config"
+install_boot_files() {
+    local directory="$FW_BOOT/boot/syslinux" module
+    select_modules && mkdir -p "$directory" || return 1
+    for module in ldlinux.c32 menu.c32 libutil.c32 libcom32.c32 libmenu.c32 libgpl.c32 liblua.c32; do
+        case "$module" in
+            ldlinux.c32|menu.c32|libutil.c32) [ -s "$MODULE_DIR/$module" ] || return 1 ;;
+            *) [ -e "$MODULE_DIR/$module" ] || continue ;;
+        esac
+        cp "$MODULE_DIR/$module" "$directory/$module.new" &&
+            cmp "$MODULE_DIR/$module" "$directory/$module.new" &&
+            mv -fT "$directory/$module.new" "$directory/$module" || return 1
+    done
 
-    # Load filesystem modules
-    modprobe -q vfat >/dev/null 2>&1 || true
-    modprobe -q fat >/dev/null 2>&1 || true
-    modprobe -q nls_cp437 >/dev/null 2>&1 || true
-    modprobe -q nls_iso8859-1 >/dev/null 2>&1 || true
-
-    (
-        echo "5"; echo "Mounting target partitions..."
-        mount -t vfat "$BOOT_PART" "$target_boot" >/dev/null 2>&1 || exit 1
-        mount -t ext4 "$CONFIG_PART" "$target_config" >/dev/null 2>&1 || exit 1
-
-        echo "10"; echo "Creating directory structure..."
-        mkdir -p "$target_boot/boot/syslinux"
-        mkdir -p "$target_boot/firmware"
-
-        echo "20"; echo "Copying kernel..."
-        cp "${BOOT_MEDIA}/boot/vmlinuz" "$target_boot/boot/" >/dev/null 2>&1 || exit 1
-        [ -f "${BOOT_MEDIA}/boot/vmlinuz.sha256" ] && cp "${BOOT_MEDIA}/boot/vmlinuz.sha256" "$target_boot/boot/vmlinuz.sha256" >/dev/null 2>&1
-        [ -f "${BOOT_MEDIA}/boot/vmlinuz.sig" ] && cp "${BOOT_MEDIA}/boot/vmlinuz.sig" "$target_boot/boot/vmlinuz.sig" >/dev/null 2>&1
-
-        echo "30"; echo "Copying initramfs..."
-        cp "${BOOT_MEDIA}/boot/initramfs-system.gz" "$target_boot/boot/initramfs.gz" >/dev/null 2>&1 || exit 1
-        [ -f "${BOOT_MEDIA}/boot/initramfs-system.gz.sha256" ] && cp "${BOOT_MEDIA}/boot/initramfs-system.gz.sha256" "$target_boot/boot/initramfs.gz.sha256" >/dev/null 2>&1
-        [ -f "${BOOT_MEDIA}/boot/initramfs-system.gz.sig" ] && cp "${BOOT_MEDIA}/boot/initramfs-system.gz.sig" "$target_boot/boot/initramfs.gz.sig" >/dev/null 2>&1
-
-        echo "40"; echo "Copying firmware image..."
-        cp "$FIRMWARE_SRC" "$target_boot/firmware/current.squashfs" >/dev/null 2>&1 || exit 1
-        [ -f "${FIRMWARE_SRC}.sha256" ] && cp "${FIRMWARE_SRC}.sha256" "$target_boot/firmware/current.squashfs.sha256" >/dev/null 2>&1
-        [ -f "${FIRMWARE_SRC}.sig" ] && cp "${FIRMWARE_SRC}.sig" "$target_boot/firmware/current.squashfs.sig" >/dev/null 2>&1
-
-        echo "70"; echo "Creating boot marker..."
-        echo "COYOTE_BOOT" > "$target_boot/coyote.marker"
-
-        echo "75"; echo "Installing bootloader files..."
-        cp "${BOOT_MEDIA}/boot/isolinux/ldlinux.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-        cp "${BOOT_MEDIA}/boot/isolinux/menu.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-        cp "${BOOT_MEDIA}/boot/isolinux/libutil.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-        cp "${BOOT_MEDIA}/boot/isolinux/libcom32.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-        cp "${BOOT_MEDIA}/boot/isolinux/libmenu.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-        cp "${BOOT_MEDIA}/boot/isolinux/libgpl.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-        cp "${BOOT_MEDIA}/boot/isolinux/liblua.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-
-        echo "80"; echo "Creating bootloader configuration..."
-        cat > "$target_boot/boot/syslinux/syslinux.cfg" << 'SYSLINUX_CFG'
+    cat > "$directory/syslinux.cfg.new" << 'SYSLINUX_CFG' || return 1
 UI menu.c32
 PROMPT 0
 TIMEOUT 30
@@ -806,14 +756,19 @@ LABEL rescue
     APPEND console=tty0 quiet rescue
 SYSLINUX_CFG
 
-        echo "85"; echo "Creating system configuration..."
-        # Build configuration JSON based on network type
-        local dns_servers="\"$NET_DNS1\""
-        [ -n "$NET_DNS2" ] && dns_servers="$dns_servers, \"$NET_DNS2\""
+    mv -fT "$directory/syslinux.cfg.new" "$directory/syslinux.cfg"
+}
 
-        if [ "$NET_TYPE" = "dhcp" ]; then
-            # DHCP configuration
-            cat > "$target_config/system.json" << EOF
+write_config() {
+    local target_config="$1"
+    # Build configuration JSON based on network type
+    local dns_servers=""
+    [ -n "$NET_DNS1" ] && dns_servers="\"$NET_DNS1\""
+    [ -n "$NET_DNS2" ] && dns_servers="$dns_servers, \"$NET_DNS2\""
+
+    if [ "$NET_TYPE" = "dhcp" ]; then
+        # DHCP configuration
+        cat > "$target_config/system.json" << EOF
 {
     "system": {
         "hostname": "$NET_HOSTNAME",
@@ -834,10 +789,10 @@ SYSLINUX_CFG
     }
 }
 EOF
-        else
-            # Static IP configuration
-            if [ -n "$NET_GATEWAY" ]; then
-                cat > "$target_config/system.json" << EOF
+    else
+        # Static IP configuration
+        if [ -n "$NET_GATEWAY" ]; then
+            cat > "$target_config/system.json" << EOF
 {
     "system": {
         "hostname": "$NET_HOSTNAME",
@@ -866,8 +821,8 @@ EOF
     }
 }
 EOF
-            else
-                cat > "$target_config/system.json" << EOF
+        else
+            cat > "$target_config/system.json" << EOF
 {
     "system": {
         "hostname": "$NET_HOSTNAME",
@@ -889,299 +844,207 @@ EOF
     }
 }
 EOF
-            fi
         fi
-
-        echo "90"; echo "Unmounting partitions..."
-        sync >/dev/null 2>&1
-        umount "$target_config" >/dev/null 2>&1
-        umount "$target_boot" >/dev/null 2>&1
-
-        echo "95"; echo "Installing syslinux bootloader..."
-        syslinux --install "$BOOT_PART" >/dev/null 2>&1 || exit 1
-
-        echo "98"; echo "Installing MBR..."
-        dd if=/usr/share/syslinux/mbr.bin of="$TARGET_DISK" bs=440 count=1 conv=notrunc >/dev/null 2>&1 || \
-        dd if=/usr/lib/syslinux/bios/mbr.bin of="$TARGET_DISK" bs=440 count=1 conv=notrunc >/dev/null 2>&1 || true
-
-        echo "100"; echo "Installation complete!"
-    ) | $DIALOG --backtitle "$BACKTITLE" \
-        --title "Installing Coyote Linux" \
-        --gauge "Initializing..." 8 60 0
-
-    return $?
+    fi
 }
 
-upgrade_system() {
-    local target_boot="/tmp/target_boot"
-    mkdir -p "$target_boot"
-
-    modprobe -q vfat >/dev/null 2>&1 || true
-    modprobe -q fat >/dev/null 2>&1 || true
-    modprobe -q nls_cp437 >/dev/null 2>&1 || true
-    modprobe -q nls_iso8859-1 >/dev/null 2>&1 || true
-
-    (
-        echo "5"; echo "Mounting boot partition..."
-        mount -t vfat "$BOOT_PART" "$target_boot" >/dev/null 2>&1 || exit 1
-
-        echo "10"; echo "Backing up existing firmware..."
-        if [ -f "$target_boot/firmware/current.squashfs" ]; then
-            mv "$target_boot/firmware/current.squashfs" "$target_boot/firmware/previous.squashfs" >/dev/null 2>&1 || true
-            [ -f "$target_boot/firmware/current.squashfs.sha256" ] && \
-                mv "$target_boot/firmware/current.squashfs.sha256" "$target_boot/firmware/previous.squashfs.sha256" >/dev/null 2>&1
-            [ -f "$target_boot/firmware/current.squashfs.sig" ] && \
-                mv "$target_boot/firmware/current.squashfs.sig" "$target_boot/firmware/previous.squashfs.sig" >/dev/null 2>&1
-        fi
-
-        echo "20"; echo "Backing up existing kernel..."
-        if [ -f "$target_boot/boot/vmlinuz" ]; then
-            mv "$target_boot/boot/vmlinuz" "$target_boot/boot/vmlinuz.prev" >/dev/null 2>&1 || true
-            [ -f "$target_boot/boot/vmlinuz.sha256" ] && mv "$target_boot/boot/vmlinuz.sha256" "$target_boot/boot/vmlinuz.prev.sha256" >/dev/null 2>&1 || true
-            [ -f "$target_boot/boot/vmlinuz.sig" ] && mv "$target_boot/boot/vmlinuz.sig" "$target_boot/boot/vmlinuz.prev.sig" >/dev/null 2>&1 || true
-        fi
-
-        echo "30"; echo "Backing up existing initramfs..."
-        if [ -f "$target_boot/boot/initramfs.gz" ]; then
-            mv "$target_boot/boot/initramfs.gz" "$target_boot/boot/initramfs.gz.prev" >/dev/null 2>&1 || true
-            [ -f "$target_boot/boot/initramfs.gz.sha256" ] && mv "$target_boot/boot/initramfs.gz.sha256" "$target_boot/boot/initramfs.gz.prev.sha256" >/dev/null 2>&1 || true
-            [ -f "$target_boot/boot/initramfs.gz.sig" ] && mv "$target_boot/boot/initramfs.gz.sig" "$target_boot/boot/initramfs.gz.prev.sig" >/dev/null 2>&1 || true
-        fi
-
-        echo "40"; echo "Installing new kernel..."
-        cp "${BOOT_MEDIA}/boot/vmlinuz" "$target_boot/boot/" >/dev/null 2>&1 || exit 1
-        [ -f "${BOOT_MEDIA}/boot/vmlinuz.sha256" ] && cp "${BOOT_MEDIA}/boot/vmlinuz.sha256" "$target_boot/boot/vmlinuz.sha256" >/dev/null 2>&1
-        [ -f "${BOOT_MEDIA}/boot/vmlinuz.sig" ] && cp "${BOOT_MEDIA}/boot/vmlinuz.sig" "$target_boot/boot/vmlinuz.sig" >/dev/null 2>&1
-
-        echo "50"; echo "Installing new initramfs..."
-        cp "${BOOT_MEDIA}/boot/initramfs-system.gz" "$target_boot/boot/initramfs.gz" >/dev/null 2>&1 || exit 1
-        [ -f "${BOOT_MEDIA}/boot/initramfs-system.gz.sha256" ] && cp "${BOOT_MEDIA}/boot/initramfs-system.gz.sha256" "$target_boot/boot/initramfs.gz.sha256" >/dev/null 2>&1
-        [ -f "${BOOT_MEDIA}/boot/initramfs-system.gz.sig" ] && cp "${BOOT_MEDIA}/boot/initramfs-system.gz.sig" "$target_boot/boot/initramfs.gz.sig" >/dev/null 2>&1
-
-        echo "60"; echo "Installing new firmware..."
-        cp "$FIRMWARE_SRC" "$target_boot/firmware/current.squashfs" >/dev/null 2>&1 || exit 1
-        [ -f "${FIRMWARE_SRC}.sha256" ] && cp "${FIRMWARE_SRC}.sha256" "$target_boot/firmware/current.squashfs.sha256" >/dev/null 2>&1
-        [ -f "${FIRMWARE_SRC}.sig" ] && cp "${FIRMWARE_SRC}.sig" "$target_boot/firmware/current.squashfs.sig" >/dev/null 2>&1
-
-        echo "70"; echo "Updating bootloader files..."
-        if [ -f "${BOOT_MEDIA}/boot/isolinux/ldlinux.c32" ]; then
-            cp "${BOOT_MEDIA}/boot/isolinux/ldlinux.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-            cp "${BOOT_MEDIA}/boot/isolinux/menu.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-            cp "${BOOT_MEDIA}/boot/isolinux/libutil.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-            cp "${BOOT_MEDIA}/boot/isolinux/libcom32.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-            cp "${BOOT_MEDIA}/boot/isolinux/libmenu.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-            cp "${BOOT_MEDIA}/boot/isolinux/libgpl.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-            cp "${BOOT_MEDIA}/boot/isolinux/liblua.c32" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-            cp "${BOOT_MEDIA}/boot/isolinux/coyote-3-square.png" "$target_boot/boot/syslinux/" >/dev/null 2>&1 || true
-        fi
-
-        echo "80"; echo "Updating bootloader configuration..."
-        cat > "$target_boot/boot/syslinux/syslinux.cfg" << 'SYSLINUX_CFG'
-UI menu.c32
-PROMPT 0
-TIMEOUT 30
-
-MENU TITLE Coyote Linux 4
-
-LABEL coyote
-    MENU LABEL Coyote Linux
-    MENU DEFAULT
-    LINUX /boot/vmlinuz
-    INITRD /boot/initramfs.gz
-    APPEND console=tty0 quiet
-
-LABEL previous
-    MENU LABEL Previous Version (after upgrade)
-    LINUX /boot/vmlinuz.prev
-    INITRD /boot/initramfs.gz.prev
-    APPEND console=tty0 quiet firmware=previous
-
-LABEL rescue
-    MENU LABEL Rescue Mode
-    LINUX /boot/vmlinuz
-    INITRD /boot/initramfs.gz
-    APPEND console=tty0 quiet rescue
-SYSLINUX_CFG
-
-        echo "95"; echo "Syncing disk..."
-        sync >/dev/null 2>&1
-        umount "$target_boot" >/dev/null 2>&1
-
-        echo "100"; echo "Upgrade complete!"
-    ) | $DIALOG --backtitle "$BACKTITLE" \
-        --title "Upgrading Coyote Linux" \
-        --gauge "Initializing..." 8 60 0
-
-    return $?
+# Mount flags belong to the worker subshell. On any error or interruption
+# retry only the mounts made by this invocation, never a wildcard device.
+cleanup_mounts() {
+    if [ "$config_mounted" = 1 ]; then umount "$WORK_DIR/config"; fi
+    if [ "$boot_mounted" = 1 ]; then umount "$WORK_DIR/boot"; fi
 }
 
-#
-# Main menu
-#
+check_upgrade_space() {
+    local file bytes available required="$BOOT_BYTES"
+    # Both the verified candidate and a snapshot of current must fit
+    # without discarding any earlier rollback files.
+    for file in "$FW_BOOT/boot/vmlinuz" "$FW_BOOT/boot/initramfs.gz" "$FW_DIR/current.squashfs"; do
+        bytes=$(stat -c %s "$file") || return 1
+        required=$((required + bytes))
+    done
+    available=$(df -Pk "$FW_BOOT" | awk 'NR == 2 { print $4 }')
+    if ! [ "$available" -ge "$(((required + 1023) / 1024))" ]; then
+        echo "Insufficient space on boot partition for upgrade and rollback" >&2
+        return 1
+    fi
+}
 
-# Check if any upgradeable installations exist
-has_upgradeable_disks() {
-    local boot_disk=""
-    if [ -n "$BOOT_MEDIA_DEV" ]; then
-        boot_disk=$(echo "$BOOT_MEDIA_DEV" | sed 's/[0-9]*$//')
+install_system() {
+    local slot=current
+    # Use the same slot layout, verification and recovery journal as PID 1.
+    # shellcheck source=/dev/null
+    . /lib/firmware.sh || return 1
+    FW_BOOT="$WORK_DIR/boot"
+    FW_DIR="$FW_BOOT/firmware"
+    FW_PENDING="$FW_DIR/.boot-pending"
+    FW_CANDIDATE="$FW_DIR/.candidate"
+    # Referenced by fw_copy in the sourced library.
+    # shellcheck disable=SC2034
+    FW_SNAPSHOT="$FW_DIR/.snapshot"
+
+    boot_mounted=0
+    config_mounted=0
+    trap cleanup_mounts EXIT
+    if [ "$UPGRADE_MODE" = 1 ]; then
+        progress 5 "Verifying installation media..."
+        verify_media || return 1
+        slot=candidate
+    else
+        check_layout || return 1
     fi
 
-    for disk in /dev/sd? /dev/nvme?n? /dev/vd?; do
-        [ -b "$disk" ] || continue
-        [ "$disk" = "$boot_disk" ] && continue
-        case "$disk" in
-            /dev/sr*) continue ;;
-        esac
-
-        if check_existing_installation "$disk"; then
-            return 0
+    progress 10 "Mounting target..."
+    check_target && has_partitions "$TARGET_DISK" || return 1
+    mount -t vfat "$BOOT_PART" "$FW_BOOT" || return 1
+    boot_mounted=1
+    if [ "$UPGRADE_MODE" = 1 ]; then
+        progress 15 "Verifying installed release and available space..."
+        [ "$(cat "$FW_BOOT/coyote.marker")" = COYOTE_BOOT ] || return 1
+        if [ -e "$FW_PENDING" ]; then
+            echo "The last upgrade is unconfirmed. Boot the installed system first." >&2
+            return 1
         fi
-    done
-    return 1
+        fw_verify current && check_upgrade_space || return 1
+        rm -rf "$FW_CANDIDATE" && mkdir "$FW_CANDIDATE" || return 1
+    else
+        mount -t ext4 "$CONFIG_PART" "$WORK_DIR/config" || return 1
+        config_mounted=1
+        mkdir -p "$FW_BOOT/boot" "$FW_DIR" || return 1
+    fi
+
+    progress 25 "Copying signed kernel, initramfs and firmware..."
+    copy_artifact "$BOOT_MEDIA/boot/vmlinuz" "$(fw_path "$slot" vmlinuz)" &&
+        copy_artifact "$BOOT_MEDIA/boot/initramfs-system.gz" "$(fw_path "$slot" initramfs.img)" &&
+        copy_artifact "$FIRMWARE_SRC" "$(fw_path "$slot" firmware.squashfs)" || return 1
+    progress 55 "Verifying copied files..."
+    fw_verify "$slot" || return 1
+    progress 65 "Installing bootloader files..."
+    install_boot_files || return 1
+
+    if [ "$UPGRADE_MODE" = 1 ]; then
+        progress 75 "Saving previous release and activating upgrade..."
+        # fw_activate can also return after successfully restoring previous.
+        fw_activate ready && [ "$(cat "$FW_PENDING")" = ready ] || return 1
+    else
+        progress 75 "Creating system configuration..."
+        write_config "$WORK_DIR/config" || return 1
+        echo COYOTE_BOOT > "$FW_BOOT/coyote.marker" || return 1
+    fi
+
+    progress 85 "Syncing and unmounting target..."
+    sync || return 1
+    if [ "$config_mounted" = 1 ]; then
+        umount "$WORK_DIR/config" || return 1
+        config_mounted=0
+    fi
+    umount "$FW_BOOT" || return 1
+    boot_mounted=0
+
+    if [ "$UPGRADE_MODE" = 0 ]; then
+        progress 90 "Installing Syslinux..."
+        check_target && check_layout || return 1
+        syslinux --install "$BOOT_PART" || return 1
+        progress 95 "Installing MBR..."
+        check_target && find_mbr || return 1
+        dd if="$MBR_BIN" of="$TARGET_DISK" bs=440 count=1 conv=notrunc,fsync || return 1
+        sync || return 1
+    fi
+    progress 100 "Finished"
 }
 
 show_main_menu() {
-    local has_upgrade=0
-    has_upgradeable_disks && has_upgrade=1
-
-    local menu_items=""
-    menu_items="install \"New Installation\" "
-
-    if [ "$has_upgrade" = "1" ]; then
-        menu_items="$menu_items upgrade \"Upgrade Existing Installation\" "
-    else
-        menu_items="$menu_items upgrade \"Upgrade (no installations found)\" "
+    local upgrade="Upgrade (no installations found)" choice has_upgrade=0
+    if has_upgradeable_disks >> "$INSTALL_LOG" 2>&1; then
+        has_upgrade=1
+        upgrade="Upgrade Existing Installation"
     fi
 
-    menu_items="$menu_items shell \"Exit to Shell\" "
-
-    eval "$DIALOG --backtitle \"$BACKTITLE\" \
-        --title \"Welcome to Coyote Linux\" \
-        --menu \"Please select an option:\" 14 60 4 \
-        $menu_items" 2>$DIALOG_TEMP
-
-    local ret=$?
-    if [ $ret -ne $DIALOG_OK ]; then
-        return 1
-    fi
-
-    local choice=$(cat $DIALOG_TEMP)
+    "$DIALOG" --backtitle "$BACKTITLE" \
+        --title "Welcome to Coyote Linux" \
+        --menu "Please select an option:" 14 60 4 \
+        install "New Installation" upgrade "$upgrade" shell "Exit to Shell" \
+        2>"$DIALOG_TEMP" || return 1
+    choice=$(cat "$DIALOG_TEMP") || return 1
 
     case "$choice" in
-        install)
-            UPGRADE_MODE=0
-            return 0
-            ;;
+        install) UPGRADE_MODE=0 ;;
         upgrade)
-            if [ "$has_upgrade" = "0" ]; then
+            if [ "$has_upgrade" = 0 ]; then
                 msg_error "No existing Coyote Linux installations found."
-                return 2  # Return to menu
+                return 2
             fi
             UPGRADE_MODE=1
-            return 0
             ;;
-        shell)
-            return 1
-            ;;
+        *) return 1 ;;
     esac
 }
 
-#
-# Main
-#
+configure_or_cancel() {
+    while ! configure_network; do
+        ask_yesno "Cancel Installation?" "Do you want to cancel the installation?"
+        # Only an explicit No retries setup. Yes and Esc return to the menu.
+        [ "$?" -eq "$DIALOG_CANCEL" ] || return 1
+    done
+}
+
+perform_installation() {
+    if [ "$UPGRADE_MODE" = 1 ]; then
+        confirm_upgrade || return 1
+        if ! run_worker "Upgrading Coyote Linux" install_system; then
+            report_failure "Upgrade failed."
+            return 1
+        fi
+        msg_info "Upgrade Complete" "Coyote Linux on $TARGET_DISK has been upgraded. Configuration and the previous release were preserved.\n\nRemove the installation media and reboot."
+    else
+        configure_or_cancel && confirm_install || return 1
+        if ! run_worker "Partitioning Disk" partition_disk; then
+            report_failure "Media or disk checks failed, or partitioning failed."
+            return 1
+        fi
+        if ! run_worker "Formatting Partitions" format_partitions; then
+            report_failure "Formatting failed."
+            return 1
+        fi
+        if ! run_worker "Installing Coyote Linux" install_system; then
+            report_failure "Installation failed."
+            return 1
+        fi
+        msg_info "Installation Complete" "Coyote Linux has been installed to $TARGET_DISK.\n\nPlease remove the installation media and reboot."
+    fi
+}
 
 main() {
-    # Check for dialog
-    if ! command -v dialog >/dev/null 2>&1; then
-        echo "Error: 'dialog' utility not found"
-        echo "Press Enter for shell..."
-        read dummy
+    if ! command -v "$DIALOG" >/dev/null 2>&1 || ! setup_installer; then
+        echo "Unable to initialize installer. Dropping to shell."
         exec /bin/sh
     fi
-
-    # Check for required files
-    if [ ! -f "$FIRMWARE_SRC" ]; then
-        msg_error "Firmware not found at $FIRMWARE_SRC\n\nBoot media may not be mounted correctly.\nBOOT_MEDIA=$BOOT_MEDIA"
-        exec /bin/sh
-    fi
-
     load_build_config
 
-    # Verify firmware signature
-    verify_firmware_source
-
-    # Warn if signature is invalid
-    if [ "$FIRMWARE_SIGNED" = "1" ] && [ "$FIRMWARE_SIG_VALID" = "0" ]; then
-        $DIALOG --backtitle "$BACKTITLE" \
-            --title "WARNING: Invalid Firmware Signature" \
-            --yesno "The firmware on this installation media has an invalid signature.\n\nThis could indicate the firmware has been tampered with or corrupted.\n\nDo you want to continue anyway? (NOT RECOMMENDED)" 12 65
-
-        if [ $? -ne $DIALOG_OK ]; then
-            exec /bin/sh
-        fi
+    "$DIALOG" --backtitle "$BACKTITLE" --infobox "Verifying installation media..." 3 45
+    if ! installer_disk >> "$INSTALL_LOG" 2>&1 || ! verify_media >> "$INSTALL_LOG" 2>&1; then
+        report_failure "Cannot identify installer media or verify its boot files, checksums and signatures. Installation blocked."
+        exec /bin/sh
     fi
 
-    # Load network modules
-    $DIALOG --backtitle "$BACKTITLE" \
-        --infobox "Detecting hardware..." 3 30
+    "$DIALOG" --backtitle "$BACKTITLE" --infobox "Detecting hardware..." 3 30
     load_network_modules
 
-    # Main menu loop
     while true; do
-        if ! show_main_menu; then
-            clear
-            echo "Exiting to shell..."
-            exec /bin/sh
-        fi
-
-        # Check for "return to menu" code
-        [ $? -eq 2 ] && continue
-
-        if [ "$UPGRADE_MODE" = "1" ]; then
-            # Upgrade path
-            select_upgrade_disk || continue
-            confirm_upgrade || continue
-
-            if upgrade_system; then
-                $DIALOG --backtitle "$BACKTITLE" \
-                    --title "Upgrade Complete" \
-                    --msgbox "Coyote Linux on $TARGET_DISK has been upgraded.\n\nYour configuration has been preserved.\n\nThe previous firmware has been saved as previous.squashfs and can be used for rollback if needed.\n\nPlease remove the installation media and reboot." 13 60
+        show_main_menu
+        case $? in
+            0) ;;
+            2) continue ;;
+            *)
                 clear
-                reboot -f
-            else
-                msg_error "Upgrade failed. Please check the error and try again."
-            fi
-        else
-            # New installation path
-            select_disk || continue
-
-            # Configure network (loop until confirmed)
-            while ! configure_network; do
-                if ! ask_yesno "Cancel Installation?" "Do you want to cancel the installation?"; then
-                    continue 2  # Back to main menu
-                fi
-            done
-
-            confirm_install || continue
-
-            if ! partition_disk; then
-                msg_error "Partitioning failed. Please check the error and try again."
-                continue
-            fi
-
-            if ! format_partitions; then
-                msg_error "Formatting failed. Please check the error and try again."
-                continue
-            fi
-
-            if install_system; then
-                msg_info "Installation Complete" "Coyote Linux has been installed to $TARGET_DISK.\n\nPlease remove the installation media and reboot."
-                clear
-                reboot -f
-            else
-                msg_error "Installation failed. Please check the error and try again."
-            fi
-        fi
+                echo "Exiting to shell..."
+                exec /bin/sh
+                ;;
+        esac
+        select_disk || continue
+        perform_installation || continue
+        clear
+        reboot -f
     done
 }
 

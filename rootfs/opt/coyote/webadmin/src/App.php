@@ -40,49 +40,54 @@ class App
      */
     public function run(): void
     {
-        // Start session if not API-only mode
-        if (!($this->config['api_only'] ?? false)) {
-            session_start();
-            Csrf::getToken();
-        }
-
         $this->applySecurityHeaders();
 
-        // Get request info
         $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
-        $uri = $_SERVER['REQUEST_URI'] ?? '/';
-        $uri = parse_url($uri, PHP_URL_PATH);
+        $uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
+        $api = $this->config['api_only'] || str_starts_with($uri, '/api/');
+        $public = $api ? ($method === 'GET' && $uri === '/api/status') : $uri === '/login';
 
-        // Check authentication for non-public routes
-        if (!$this->isPublicRoute($uri) && !$this->auth->isAuthenticated()) {
-            if ($this->config['api_only'] ?? false) {
-                http_response_code(401);
-                echo json_encode(['error' => 'Unauthorized']);
-                return;
-            }
-            $this->redirect('/login');
-            return;
+        // Health probes need neither a session nor an appliance identity.
+        if (!$api) {
+            session_start();
+            Csrf::getToken();
+        } elseif (!$public && !empty($_COOKIE[session_name()])) {
+            session_start();
         }
 
-        if (
-            !$this->isDevelopmentBuild()
-            && !$this->isPublicRoute($uri)
-            && $this->auth->isAuthenticated()
-            && $this->auth->needsPasswordChange()
-            && !$this->isPasswordChangeRoute($uri, $method)
-        ) {
-            if ($this->config['api_only'] ?? false) {
+        if (!$public) {
+            // The development UI bypass is never an API credential.
+            $user = $api && $this->auth->isBypassed() ? null : $this->auth->getCurrentUser();
+            if ($user === null) {
+                if ($api) {
+                    http_response_code(401);
+                    echo json_encode(['error' => 'Unauthorized']);
+                    return;
+                }
+                $this->redirect('/login');
+                return;
+            }
+
+            if ($api && $user !== 'admin') {
                 http_response_code(403);
-                echo json_encode(['error' => 'Password change required']);
+                echo json_encode(['error' => 'Administrator access required']);
                 return;
             }
 
-            $this->redirect('/system/password');
-            return;
+            if ($this->auth->needsPasswordChange() && ($api || !$this->isPasswordChangeRoute($uri, $method))) {
+                if ($api) {
+                    http_response_code(403);
+                    echo json_encode(['error' => 'Password change required']);
+                    return;
+                }
+                $this->redirect('/system/password');
+                return;
+            }
         }
 
-        if ($this->requiresCsrfValidation($method, $uri) && !Csrf::validate(Csrf::getRequestToken())) {
-            if ($this->isApiRequest($uri) || $this->isAjaxRequest()) {
+        if (!$public && !in_array($method, ['GET', 'HEAD', 'OPTIONS'], true)
+            && !Csrf::validate(Csrf::getRequestToken())) {
+            if ($api || $this->isAjaxRequest()) {
                 http_response_code(403);
                 echo json_encode(['error' => 'Invalid CSRF token']);
                 return;
@@ -262,11 +267,6 @@ class App
         $this->router->get('/certificates', [Controller\CertificateController::class, 'index']);
         $this->router->get('/certificates/upload', [Controller\CertificateController::class, 'upload']);
         $this->router->post('/certificates/upload', [Controller\CertificateController::class, 'saveUpload']);
-        $this->router->get('/certificates/acme', [Controller\CertificateController::class, 'acme']);
-        $this->router->post('/certificates/acme/register', [Controller\CertificateController::class, 'acmeRegister']);
-        $this->router->post('/certificates/acme/request', [Controller\CertificateController::class, 'acmeRequest']);
-        $this->router->post('/certificates/acme/renew', [Controller\CertificateController::class, 'acmeRenew']);
-        $this->router->post('/certificates/acme/renew-all', [Controller\CertificateController::class, 'acmeRenewAll']);
         $this->router->post('/certificates/ssl', [Controller\CertificateController::class, 'saveSslCertificate']);
         $this->router->get('/certificates/{id}', [Controller\CertificateController::class, 'view']);
         $this->router->post('/certificates/{id}/delete', [Controller\CertificateController::class, 'delete']);
@@ -293,7 +293,7 @@ class App
         $this->router->post('/system/reboot', [Controller\SystemController::class, 'reboot']);
         $this->router->post('/system/shutdown', [Controller\SystemController::class, 'shutdown']);
         $this->router->post('/system/backup', [Controller\SystemController::class, 'backup']);
-        $this->router->get('/system/backup/download', [Controller\SystemController::class, 'downloadBackup']);
+        $this->router->post('/system/backup/download', [Controller\SystemController::class, 'downloadBackup']);
         $this->router->post('/system/restore', [Controller\SystemController::class, 'restore']);
         $this->router->post('/system/restore/upload', [Controller\SystemController::class, 'uploadRestore']);
         $this->router->post('/system/backup/delete', [Controller\SystemController::class, 'deleteBackup']);
@@ -345,12 +345,8 @@ class App
      */
     public function registerApiRoutes(): void
     {
-        $features = new FeatureFlags();
-
-        // Status
         $this->router->get('/api/status', [Api\StatusApi::class, 'index']);
         $this->router->get('/api/status/system', [Api\StatusApi::class, 'system']);
-        $this->router->get('/api/status/network', [Api\StatusApi::class, 'network']);
 
         // Config
         $this->router->get('/api/config', [Api\ConfigApi::class, 'get']);
@@ -360,34 +356,14 @@ class App
         $this->router->post('/api/config/confirm', [Api\ConfigApi::class, 'confirm']);
         $this->router->post('/api/config/rollback', [Api\ConfigApi::class, 'rollback']);
 
-        // Firewall
-        $this->router->get('/api/firewall/status', [Api\FirewallApi::class, 'status']);
-        $this->router->get('/api/firewall/rules', [Api\FirewallApi::class, 'rules']);
-        $this->router->post('/api/firewall/rules', [Api\FirewallApi::class, 'saveRules']);
-
-        if ($features->isLoadBalancerAvailable()) {
-            // Load Balancer
-            $this->router->get('/api/loadbalancer/status', [Api\LoadBalancerApi::class, 'status']);
-            $this->router->get('/api/loadbalancer/stats', [Api\LoadBalancerApi::class, 'stats']);
-        }
-    }
-
-    /**
-     * Check if a route is public (no auth required).
-     *
-     * @param string $uri Request URI
-     * @return bool True if public
-     */
-    private function isPublicRoute(string $uri): bool
-    {
-        $publicRoutes = ['/login', '/api/status'];
-
-        // Exact match
-        if (in_array($uri, $publicRoutes, true)) {
-            return true;
-        }
-
-        return false;
+        // No supported API contract for topology, rules, or load-balancer data.
+        $disabled = [Api\StatusApi::class, 'disabled'];
+        $this->router->get('/api/status/network', $disabled);
+        $this->router->get('/api/firewall/status', $disabled);
+        $this->router->get('/api/firewall/rules', $disabled);
+        $this->router->post('/api/firewall/rules', $disabled);
+        $this->router->get('/api/loadbalancer/status', $disabled);
+        $this->router->get('/api/loadbalancer/stats', $disabled);
     }
 
     private function isPasswordChangeRoute(string $uri, string $method): bool
@@ -412,36 +388,10 @@ class App
         return defined('COYOTE_DEV_BUILD') && COYOTE_DEV_BUILD === true;
     }
 
-    private function isApiRequest(string $uri): bool
-    {
-        return strpos($uri, '/api/') === 0;
-    }
-
     private function isAjaxRequest(): bool
     {
         return isset($_SERVER['HTTP_X_REQUESTED_WITH'])
             && strtolower((string)$_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest';
-    }
-
-    private function requiresCsrfValidation(string $method, string $uri): bool
-    {
-        if ($this->config['api_only'] ?? false) {
-            return false;
-        }
-
-        if (!in_array($method, ['POST', 'PUT', 'DELETE'], true)) {
-            return false;
-        }
-
-        if ($this->isPublicRoute($uri)) {
-            return false;
-        }
-
-        if (!$this->auth->isAuthenticated()) {
-            return false;
-        }
-
-        return true;
     }
 
     private function applySecurityHeaders(): void

@@ -8,7 +8,7 @@ $serverConfig = is_array($serverConfig ?? null) ? $serverConfig : [];
 
 $protocol = strtoupper((string)($serverConfig['protocol'] ?? 'udp'));
 $port = (int)($serverConfig['port'] ?? 1194);
-$host = trim((string)($serverConfig['public_host'] ?? $serverConfig['remote_host'] ?? $serverName));
+$host = trim((string)($serverConfig['public_host'] ?? ''));
 ?>
 
 <div class="page-header">
@@ -32,7 +32,4 @@ $host = trim((string)($serverConfig['public_host'] ?? $serverConfig['remote_host
         <a href="/vpn/openvpn/client/<?= urlencode($serverName) ?>/<?= urlencode($clientName) ?>/download" class="btn btn-primary">Download .ovpn</a>
     </p>
 
-    <div class="placeholder-box" style="margin-top: 1rem;">
-        <p>Scan with OpenVPN Connect app</p>
-    </div>
 </div>

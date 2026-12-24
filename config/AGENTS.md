@@ -16,7 +16,7 @@ Documentation for persistent configuration partition layout. Runtime configurati
 ## CONVENTIONS
 
 - `/mnt/config/system.json` is the main persistent system configuration.
-- `/mnt/config/webadmin-users.json` stores webadmin credentials.
+- `system.json` stores WebAdmin password hashes in `users` and the local root password hash in `system.root_password_hash`.
 - `/mnt/config/backups/*.json` stores configuration backups.
 - Normal operation keeps the config partition read-only and remounts writable only around saves.
 - Working edits are staged in `/tmp/working-config`; active runtime state is copied to `/tmp/running-config`.

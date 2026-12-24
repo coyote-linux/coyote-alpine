@@ -9,8 +9,13 @@ BUILD_NUMBER := $(shell cat $(BUILD_NUMBER_FILE) 2>/dev/null || echo 0)
 VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(BUILD_NUMBER)
 
 CONFIG_FILE := .config
+KERNEL_VERSION_CONF := kernel-version.conf
+
+# Single source of truth for the custom kernel version (DEFAULT_KERNEL_VERSION).
+# Shared verbatim with the shell build scripts, which source the same file.
+include $(KERNEL_VERSION_CONF)
+
 DEFAULT_KERNEL_TYPE := custom
-DEFAULT_KERNEL_VERSION := 7.0.3
 DEFAULT_DEV_BUILD := 0
 DEFAULT_FIRMWARE_SIZE_MB := 512
 DEFAULT_BOOT_PARTITION_SIZE_MIB := 4096
@@ -27,6 +32,9 @@ MIN_BOOT_PARTITION_SIZE_MIB := 512
 
 CONFIG_KERNEL_TYPE ?= $(DEFAULT_KERNEL_TYPE)
 KERNEL_VERSION ?= $(DEFAULT_KERNEL_VERSION)
+# Kernel.org names the first tarball X.Y, but uname -r and modules_install
+# use X.Y.0. Keep the source version for archive names and build markers.
+KERNEL_RELEASE := $(shell printf '%s\n' "$(KERNEL_VERSION)" | sed -E 's/^[0-9]+\.[0-9]+$$/&.0/')
 CONFIG_DEV_BUILD ?= $(DEFAULT_DEV_BUILD)
 CONFIG_FIRMWARE_SIZE_MB ?= $(DEFAULT_FIRMWARE_SIZE_MB)
 CONFIG_BOOT_PARTITION_SIZE_MIB ?= $(DEFAULT_BOOT_PARTITION_SIZE_MIB)
@@ -54,7 +62,7 @@ ROOTFS_FILES := $(shell find $(ROOTFS_SRC) -type f 2>/dev/null)
 INITRAMFS_FILES := $(shell find $(INITRAMFS_DIR) -type f 2>/dev/null)
 INITRAMFS_INSTALLER_FILES := $(shell find $(INITRAMFS_INSTALLER_DIR) -type f 2>/dev/null)
 
-.PHONY: all clean firmware installer iso initramfs initramfs-installer kernel rootfs distclean help rebuild-firmware rebuild-iso sign bump-version show-version menuconfig show-config update-archive
+.PHONY: all clean firmware installer iso initramfs initramfs-installer kernel rootfs rootfs-ready distclean help rebuild-firmware rebuild-iso sign bump-version show-version menuconfig show-config update-archive
 
 all: firmware
 
@@ -103,6 +111,9 @@ help:
 	@echo "  initramfs-installer - Build initramfs for installer (simplified)"
 	@echo "  installer           - Build USB installer image"
 	@echo "  iso                 - Build ISO installer image (for CD/VM boot)"
+	@echo "  test-release        - Run required suites on the signed build without rebuilding"
+	@echo "  test-qemu           - Exercise installed disks (requires BASELINE_ISO)"
+	@echo "  release-gate        - Require both suites and QEMU (requires BASELINE_ISO)"
 	@echo "  rebuild-firmware    - Force rebuild firmware (preserves rootfs)"
 	@echo "  rebuild-iso         - Force rebuild firmware and ISO"
 	@echo "  show-version        - Show current and next version numbers"
@@ -122,22 +133,39 @@ help:
 	@echo "  make sign       # Sign firmware (if COYOTE_SIGNING_KEY set in .local-config)"
 	@echo "  make iso        # Rebuild ISO with new firmware"
 
-# Build the Alpine rootfs with Coyote overlay
-rootfs: kernel
-	@echo "Building rootfs..."
-	CONFIG_KERNEL_TYPE="$(CONFIG_KERNEL_TYPE)" \
-	KERNEL_VERSION="$(KERNEL_VERSION)" \
-	CONFIG_DOTNET="$(CONFIG_DOTNET)" \
-	CONFIG_LOADBALANCER="$(CONFIG_LOADBALANCER)" \
-	CONFIG_IPSEC="$(CONFIG_IPSEC)" \
-	CONFIG_OPENVPN="$(CONFIG_OPENVPN)" \
-	CONFIG_WIREGUARD="$(CONFIG_WIREGUARD)" \
-	./mkrootfs.sh
-	@touch $(ROOTFS_BUILD)/.stamp
+# Explicit rootfs builds refresh packages. Firmware can reuse a matching rootfs.
+rootfs: ROOTFS_REFRESH := 1
+rootfs: rootfs-ready
+
+rootfs-ready: kernel
+	@set -e; \
+	stamp="$(ROOTFS_BUILD)/.stamp"; \
+	kernel_id="$(CONFIG_KERNEL_TYPE):$(KERNEL_VERSION)"; \
+	modules="$(ROOTFS_BUILD)/lib/modules/$(KERNEL_RELEASE)"; \
+	archive="../kernel/output/modules-$(KERNEL_VERSION).tar.gz"; \
+	if [ "$(ROOTFS_REFRESH)" = "1" ] || [ "$$(cat "$$stamp" 2>/dev/null)" != "$$kernel_id" ] || \
+	   [ mkrootfs.sh -nt "$$stamp" ] || [ apk-packages.txt -nt "$$stamp" ] || [ "$(CONFIG_FILE)" -nt "$$stamp" ] || \
+	   [ -n "$$(find $(ROOTFS_SRC) ../installer ../initramfs/bin ../initramfs/lib lighttpd -newer "$$stamp" -print -quit 2>/dev/null)" ] || \
+	   { [ "$(CONFIG_KERNEL_TYPE)" = "custom" ] && { [ ! -d "$$modules" ] || [ "$$archive" -nt "$$stamp" ]; }; }; then \
+		echo "Building rootfs for $$kernel_id..."; \
+		CONFIG_KERNEL_TYPE="$(CONFIG_KERNEL_TYPE)" \
+		KERNEL_VERSION="$(KERNEL_VERSION)" \
+		CONFIG_DOTNET="$(CONFIG_DOTNET)" \
+		CONFIG_LOADBALANCER="$(CONFIG_LOADBALANCER)" \
+		CONFIG_IPSEC="$(CONFIG_IPSEC)" \
+		CONFIG_OPENVPN="$(CONFIG_OPENVPN)" \
+		CONFIG_WIREGUARD="$(CONFIG_WIREGUARD)" \
+		./mkrootfs.sh; \
+		if [ "$(CONFIG_KERNEL_TYPE)" = "custom" ] && [ ! -d "$$modules" ]; then \
+			echo "Error: rootfs is missing modules for $(KERNEL_RELEASE)" >&2; exit 1; \
+		fi; \
+		printf '%s\n' "$$kernel_id" > "$$stamp"; \
+	fi
 
 # Build the main firmware squashfs image
 # This target increments the build number and creates the firmware
-firmware: $(ROOTFS_BUILD)/.stamp $(ROOTFS_FILES)
+firmware: rootfs-ready initramfs $(ROOTFS_FILES)
+	@./check-signing.sh
 	@if [ "$(NO_BUMP)" = "1" ]; then \
 		NEW_BUILD=$(BUILD_NUMBER); \
 		echo "Skipping build number bump (NO_BUMP=1)"; \
@@ -192,7 +220,7 @@ firmware: $(ROOTFS_BUILD)/.stamp $(ROOTFS_FILES)
 	echo 'PRETTY_NAME="Coyote Linux $(VERSION_MAJOR).$(VERSION_MINOR)"' >> $(ROOTFS_BUILD)/etc/os-release; \
 	echo 'HOME_URL="https://www.coyotelinux.com/"' >> $(ROOTFS_BUILD)/etc/os-release; \
 	echo 'BUG_REPORT_URL="https://github.com/coyote-linux/coyote-alpine/issues"' >> $(ROOTFS_BUILD)/etc/os-release; \
-	./mksquashfs.sh $(ROOTFS_BUILD) "$$FIRMWARE_FILE" "$(SQUASHFS_OPTS)"; \
+	./mksquashfs.sh $(ROOTFS_BUILD) "$$FIRMWARE_FILE" "$(SQUASHFS_OPTS)" || exit 1; \
 	MAX_FIRMWARE_BYTES=$$(( $(CONFIG_FIRMWARE_SIZE_MB) * 1024 * 1024 )); \
 	ACTUAL_FIRMWARE_BYTES=$$(stat -c%s "$$FIRMWARE_FILE"); \
 	if [ "$$ACTUAL_FIRMWARE_BYTES" -gt "$$MAX_FIRMWARE_BYTES" ]; then \
@@ -201,22 +229,8 @@ firmware: $(ROOTFS_BUILD)/.stamp $(ROOTFS_FILES)
 		exit 1; \
 	fi; \
 	sha256sum "$$FIRMWARE_FILE" > "$$FIRMWARE_FILE.sha256"; \
-	if [ -f .local-config ]; then \
-		. ./.local-config; \
-		if [ -n "$$COYOTE_SIGNING_KEY" ] && [ -f "$$COYOTE_SIGNING_KEY" ]; then \
-			echo "Signing firmware..."; \
-			./sign-firmware.sh "$$FIRMWARE_FILE"; \
-		else \
-			echo "Note: Firmware not signed (COYOTE_SIGNING_KEY not configured)"; \
-		fi \
-	else \
-		echo "Note: Firmware not signed (no .local-config)"; \
-	fi; \
-	if [ ! -f "$(BUILD_DIR)/vmlinuz" ] || [ ! -f "$(BUILD_DIR)/initramfs.cpio.gz" ] || [ "$$(cat "$(KERNEL_VERSION_FILE)" 2>/dev/null)" != "$(CONFIG_KERNEL_TYPE):$(KERNEL_VERSION)" ]; then \
-		echo "Kernel/initramfs missing or built for a different kernel, building initramfs for update archive..."; \
-		CONFIG_KERNEL_TYPE="$(CONFIG_KERNEL_TYPE)" KERNEL_VERSION="$(KERNEL_VERSION)" $(MAKE) initramfs || exit 1; \
-	fi; \
-	./mkupdate.sh "$$NEW_VERSION" "$$FIRMWARE_FILE" "$(BUILD_DIR)/vmlinuz" "$(BUILD_DIR)/initramfs.cpio.gz" "$(BUILD_DIR)"; \
+	./sign-firmware.sh "$$FIRMWARE_FILE" || exit 1; \
+	./mkupdate.sh "$$NEW_VERSION" "$$FIRMWARE_FILE" "$(BUILD_DIR)/vmlinuz" "$(BUILD_DIR)/initramfs.cpio.gz" "$(BUILD_DIR)" || exit 1; \
 	echo ""; \
 	echo "Firmware image created: $$FIRMWARE_FILE"; \
 	echo "Update archive created: $(BUILD_DIR)/coyote-update-$$NEW_VERSION.tar.gz"
@@ -227,11 +241,20 @@ update-archive:
 		echo "Error: No firmware image found. Run 'make firmware' first."; \
 		exit 1; \
 	fi; \
-	VERSION=$$(basename "$$FIRMWARE_FILE" | sed 's/firmware-\(.*\)\.squashfs/\1/'); \
-	if [ ! -f "$(BUILD_DIR)/vmlinuz" ] || [ ! -f "$(BUILD_DIR)/initramfs.cpio.gz" ] || [ "$$(cat "$(KERNEL_VERSION_FILE)" 2>/dev/null)" != "$(CONFIG_KERNEL_TYPE):$(KERNEL_VERSION)" ]; then \
+	if [ "$(CONFIG_KERNEL_TYPE)" = "custom" ] && \
+	   { [ "../kernel/output/modules-$(KERNEL_VERSION).tar.gz" -nt "$$FIRMWARE_FILE" ] || \
+	     ! unsquashfs -ls "$$FIRMWARE_FILE" "lib/modules/$(KERNEL_RELEASE)" | grep -Fx "squashfs-root/lib/modules/$(KERNEL_RELEASE)" >/dev/null; }; then \
+		echo "Error: $$FIRMWARE_FILE lacks current modules for $(KERNEL_RELEASE). Run 'make firmware' first." >&2; \
+		exit 1; \
+	fi; \
+	if [ ! -f "$(BUILD_DIR)/vmlinuz" ] || [ ! -f "$(BUILD_DIR)/initramfs.cpio.gz" ] || \
+	   [ "$$(cat "$(KERNEL_VERSION_FILE)" 2>/dev/null)" != "$(CONFIG_KERNEL_TYPE):$(KERNEL_VERSION)" ] || \
+	   { [ "$(CONFIG_KERNEL_TYPE)" = "custom" ] && [ "../kernel/output/kernel-$(KERNEL_VERSION).tar.gz" -nt "$(KERNEL_VERSION_FILE)" ]; }; then \
 		echo "Kernel/initramfs missing or built for a different kernel, building initramfs..."; \
 		CONFIG_KERNEL_TYPE="$(CONFIG_KERNEL_TYPE)" KERNEL_VERSION="$(KERNEL_VERSION)" $(MAKE) initramfs || exit 1; \
-	fi; \
+	fi
+	@FIRMWARE_FILE=$$(ls -t $(BUILD_DIR)/firmware-*.squashfs 2>/dev/null | head -1); \
+	VERSION=$$(basename "$$FIRMWARE_FILE" | sed 's/firmware-\(.*\)\.squashfs/\1/'); \
 	./mkupdate.sh "$$VERSION" "$$FIRMWARE_FILE" "$(BUILD_DIR)/vmlinuz" "$(BUILD_DIR)/initramfs.cpio.gz" "$(BUILD_DIR)"
 
 # Sign firmware image (manual target - signs the latest firmware)
@@ -252,7 +275,7 @@ kernel:
 		echo "Kernel type is alpine-lts; skipping custom kernel build"; \
 	fi
 
-initramfs: kernel
+initramfs: rootfs-ready
 	@echo "Building kernel and initramfs..."
 	@mkdir -p $(BUILD_DIR)
 	KERNEL_TYPE="$(CONFIG_KERNEL_TYPE)" KERNEL_VERSION="$(KERNEL_VERSION)" ./mkinitramfs.sh
@@ -319,6 +342,10 @@ rebuild-initramfs-installer:
 	$(MAKE) initramfs-installer
 
 # Development helpers
+.PHONY: test-release test-qemu release-gate
+test-release test-qemu release-gate:
+	@../tests/release-gate.sh "$@" "$(VERSION)"
+
 .PHONY: test-boot lint shell
 
 test-boot: firmware kernel initramfs

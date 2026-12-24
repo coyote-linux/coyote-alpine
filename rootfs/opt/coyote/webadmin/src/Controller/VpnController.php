@@ -3,10 +3,13 @@
 namespace Coyote\WebAdmin\Controller;
 
 use Coyote\Certificate\CertificateStore;
+use Coyote\System\ConfigLock;
 use Coyote\Vpn\EasyRsaService;
 use Coyote\Vpn\OpenVpnInstance;
 use Coyote\Vpn\OpenVpnService;
 use Coyote\Vpn\StrongSwanService;
+use Coyote\Vpn\VpnManager;
+use Coyote\Vpn\VpnValidator;
 use Coyote\Vpn\WireGuardInterface;
 use Coyote\Vpn\WireGuardPeer;
 use Coyote\Vpn\WireGuardService;
@@ -122,13 +125,14 @@ class VpnController extends BaseController
         }
 
         $tunnelsWithStatus = [];
+        $statuses = (new VpnManager($config->get('vpn', [])))->getTunnelStatus();
 
         foreach ($tunnels as $name => $tunnelConfig) {
             if (!is_array($tunnelConfig)) {
                 continue;
             }
 
-            $status = $this->strongSwanService->getTunnelStatus((string)$name);
+            $status = $statuses[$name];
             $tunnelConfig['name'] = (string)$name;
             $tunnelConfig['status'] = $status;
             $tunnelsWithStatus[(string)$name] = $tunnelConfig;
@@ -175,6 +179,10 @@ class VpnController extends BaseController
 
     public function saveIpsecTunnel(array $params = []): void
     {
+        if (!$this->validForm(['ike_version'])) {
+            $this->redirect('/vpn/ipsec');
+            return;
+        }
         $routeName = (string)($params['name'] ?? '');
         $isNew = $routeName === '';
         $name = $isNew ? trim((string)$this->post('name', '')) : $routeName;
@@ -199,7 +207,7 @@ class VpnController extends BaseController
 
         if ($name === '') {
             $errors[] = 'Tunnel name is required';
-        } elseif (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*$/', $name)) {
+        } elseif (!preg_match('/\A[a-zA-Z][a-zA-Z0-9_-]{0,63}\z/', $name)) {
             $errors[] = 'Tunnel name must start with a letter and contain only letters, numbers, underscores, and hyphens';
         }
 
@@ -226,7 +234,7 @@ class VpnController extends BaseController
         if ($authMethod === 'cert') {
             if ($certificateId === '') {
                 $errors[] = 'Certificate is required for X.509 authentication';
-            } elseif (!$this->certificateStore->initialize() || !$this->certificateStore->exists($certificateId)) {
+            } elseif (!$this->certificateStore->initialize() || ($this->certificateStore->get($certificateId)['type'] ?? '') !== CertificateStore::DIR_SERVER) {
                 $errors[] = 'Selected certificate was not found';
             }
         }
@@ -305,8 +313,18 @@ class VpnController extends BaseController
             unset($tunnels[$routeName]);
         }
 
+        $errors = $this->strongSwanService->getConfigGenerator()->validate(['tunnels' => [$name => $tunnel]]);
+        if ($errors) {
+            $this->flash('error', implode('. ', $errors));
+            $this->redirect($isNew ? '/vpn/ipsec/new' : '/vpn/ipsec/' . urlencode($routeName));
+            return;
+        }
+
         $tunnels[$name] = $tunnel;
         $config->set('vpn.ipsec.tunnels', $tunnels);
+        if ($enabled) {
+            $config->set('vpn.ipsec.enabled', true);
+        }
 
         if ($this->configService->saveWorkingConfig($config)) {
             $this->flash('success', $isNew ? "Tunnel '{$name}' created" : "Tunnel '{$name}' updated");
@@ -330,6 +348,9 @@ class VpnController extends BaseController
         }
 
         unset($tunnels[$name]);
+        if (!$tunnels) {
+            $config->set('vpn.ipsec.enabled', false);
+        }
         $config->set('vpn.ipsec.tunnels', $tunnels);
 
         if ($this->configService->saveWorkingConfig($config)) {
@@ -377,6 +398,7 @@ class VpnController extends BaseController
         }
 
         $instancesWithStatus = [];
+        $statuses = (new VpnManager($config->get('vpn', [])))->getOpenVpnStatus()['instances'];
 
         foreach ($instances as $name => $instanceConfig) {
             if (!is_array($instanceConfig)) {
@@ -384,7 +406,7 @@ class VpnController extends BaseController
             }
 
             $instance = $this->buildOpenVpnInstanceForForm((string)$name, $instanceConfig);
-            $instance['status'] = $this->openVpnService->getStatus((string)$name);
+            $instance['status'] = $statuses[$name];
             $instancesWithStatus[(string)$name] = $instance;
         }
 
@@ -422,6 +444,10 @@ class VpnController extends BaseController
 
     public function saveOpenvpnInstance(array $params = []): void
     {
+        if (!$this->validForm(['port', 'remote_port', 'keepalive_interval', 'keepalive_timeout'])) {
+            $this->redirect('/vpn/openvpn');
+            return;
+        }
         $routeName = (string)($params['name'] ?? '');
         $isNew = $routeName === '';
         $name = $isNew ? trim((string)$this->post('name', '')) : trim((string)$this->post('name', $routeName));
@@ -434,6 +460,8 @@ class VpnController extends BaseController
         $pushRoutes = $this->parseTextAreaLines(trim((string)$this->post('push_routes', '')));
         $pushDns = $this->parseDnsList(trim((string)$this->post('push_dns', '')));
         $clientToClient = $this->post('client_to_client', '') === '1';
+        $publicHost = trim((string)$this->post('public_host', ''));
+        $certificateName = trim((string)$this->post('certificate_name', ''));
         $remoteHost = trim((string)$this->post('remote_host', ''));
         $remotePort = (int)$this->post('remote_port', '1194');
         $cipher = trim((string)$this->post('cipher', 'AES-256-GCM'));
@@ -455,11 +483,16 @@ class VpnController extends BaseController
             'client_to_client' => $clientToClient,
             'keepalive_interval' => $keepaliveInterval,
             'keepalive_timeout' => $keepaliveTimeout,
+            'public_host' => $publicHost,
+            'certificate_name' => $certificateName !== '' ? $certificateName : $name,
             'remote_host' => $remoteHost,
             'remote_port' => $remotePort,
         ]);
 
         $errors = $openVpnInstance->validate();
+        if ($mode === 'server' && $publicHost === '') {
+            $errors[] = 'Set the public address or DNS name for client downloads';
+        }
         $config = $this->configService->getWorkingConfig();
         $instances = $config->get('vpn.openvpn.instances', []);
 
@@ -490,7 +523,9 @@ class VpnController extends BaseController
         }
 
         $instances[$name] = $openVpnInstance->toArray();
-        $config->set('vpn.openvpn.enabled', true);
+        if ($enabled) {
+            $config->set('vpn.openvpn.enabled', true);
+        }
         $config->set('vpn.openvpn.instances', $instances);
 
         if ($this->configService->saveWorkingConfig($config)) {
@@ -538,7 +573,6 @@ class VpnController extends BaseController
                 'caInfo' => [],
                 'serverCerts' => [],
                 'clientCerts' => [],
-                'dhGenerated' => false,
                 'serverInstances' => [],
             ]);
             return;
@@ -547,7 +581,7 @@ class VpnController extends BaseController
         $downloadType = trim((string)$this->query('download', ''));
         $downloadName = trim((string)$this->query('name', ''));
 
-        if ($downloadType === 'server-cert' && $downloadName !== '') {
+        if ($downloadType === 'server-cert' && $this->isValidOpenVpnName($downloadName)) {
             $path = $this->easyRsaService->getServerCertPath($downloadName);
             if ($path !== null && file_exists($path)) {
                 $content = file_get_contents($path);
@@ -585,7 +619,6 @@ class VpnController extends BaseController
             'caInfo' => $this->parseCertificateInfo($this->easyRsaService->getCaCertContent()),
             'serverCerts' => $this->easyRsaService->listServerCerts(),
             'clientCerts' => $this->easyRsaService->listClientCerts(),
-            'dhGenerated' => $this->easyRsaService->getDhPath() !== null,
             'serverInstances' => $serverInstances,
         ]);
     }
@@ -594,13 +627,8 @@ class VpnController extends BaseController
     {
         $action = trim((string)$this->post('action', 'init'));
 
-        if ($action === 'dh') {
-            if ($this->easyRsaService->generateDhParams()) {
-                $this->flash('success', 'DH parameters generated');
-            } else {
-                $this->flash('error', 'Failed to generate DH parameters');
-            }
-
+        if ($action !== 'init') {
+            $this->flash('error', 'Unsupported PKI action');
             $this->redirect('/vpn/openvpn/pki');
             return;
         }
@@ -662,11 +690,22 @@ class VpnController extends BaseController
             return;
         }
 
-        if ($this->easyRsaService->revokeCert($name)) {
-            $this->flash('success', "Client certificate '{$name}' revoked");
-        } else {
-            $this->flash('error', 'Failed to revoke client certificate');
-        }
+        $error = ConfigLock::run(function () use ($name) {
+            if (ConfigLock::pending()) {
+                return 'Confirm or cancel the pending configuration first';
+            }
+            if (!in_array($name, array_column($this->easyRsaService->listClientCerts(), 'name'), true)
+                || !$this->easyRsaService->revokeCert($name)) {
+                return 'Failed to revoke client certificate or generate the revocation list';
+            }
+            // Refresh the inline CRL from running state, never from an unapplied draft.
+            $vpn = $this->configService->getRunningConfig()->get('vpn', []);
+            if (($vpn['openvpn']['enabled'] ?? false) && !(new VpnManager($vpn))->applyConfig($vpn)) {
+                return 'Certificate revoked on disk. Failed to reload the active VPN revocation list';
+            }
+            return '';
+        });
+        $this->flash($error === '' ? 'success' : 'error', $error ?: "Client certificate '{$name}' revoked");
 
         $this->redirect('/vpn/openvpn/pki');
     }
@@ -695,6 +734,13 @@ class VpnController extends BaseController
             return;
         }
 
+        if (!VpnValidator::host($serverConfig['public_host'] ?? null)
+            || !in_array($clientName, array_column($this->easyRsaService->listClientCerts(), 'name'), true)) {
+            $this->flash('error', 'A public server host and valid client certificate are required');
+            $this->redirect('/vpn/openvpn/pki');
+            return;
+        }
+
         if ($this->query('view', '') === '1') {
             $this->render('pages/vpn/openvpn-client-download', [
                 'serverName' => $serverName,
@@ -714,15 +760,17 @@ class VpnController extends BaseController
             return;
         }
 
-        $ovpn = $this->openVpnService->generateClientOvpn(
-            $serverName,
-            $clientName,
-            $serverConfig,
-            $caCert,
-            $clientCert,
-            $clientKey
-        );
+        try {
+            $ovpn = $this->openVpnService->generateClientOvpn(
+                $serverName, $clientName, $serverConfig, $caCert, $clientCert, $clientKey
+            );
+        } catch (\InvalidArgumentException | \RuntimeException $e) {
+            $this->flash('error', $e->getMessage());
+            $this->redirect('/vpn/openvpn/pki');
+            return;
+        }
 
+        header('Cache-Control: no-store');
         $filename = $serverName . '-' . $clientName . '.ovpn';
         header('Content-Type: application/octet-stream');
         header('Content-Disposition: attachment; filename="' . $filename . '"');
@@ -741,7 +789,7 @@ class VpnController extends BaseController
         }
 
         $interfaces = is_array($wireguard['interfaces'] ?? null) ? $wireguard['interfaces'] : [];
-        $statusByInterface = $this->wireGuardService->getInterfaceStatus();
+        $statusByInterface = (new VpnManager(['wireguard' => $wireguard]))->getWireGuardStatus();
         $items = [];
 
         foreach ($interfaces as $name => $interfaceConfig) {
@@ -809,6 +857,7 @@ class VpnController extends BaseController
         $wireguardInterface['name'] = $name;
         $peers = is_array($wireguardInterface['peers'] ?? null) ? $wireguardInterface['peers'] : [];
         $peerRows = [];
+        $interfaceStatus = $this->wireGuardService->getStatus($name);
 
         foreach ($peers as $peer) {
             if (!is_array($peer)) {
@@ -820,7 +869,7 @@ class VpnController extends BaseController
                 continue;
             }
 
-            $peer['status'] = $this->wireGuardService->getPeerStatus($name, $publicKey);
+            $peer['status'] = $interfaceStatus['peers'][$publicKey] ?? [];
             $peerRows[] = $peer;
         }
 
@@ -829,7 +878,7 @@ class VpnController extends BaseController
         $data = [
             'isNew' => false,
             'interface' => $wireguardInterface,
-            'interfaceStatus' => $this->wireGuardService->getStatus($name),
+            'interfaceStatus' => $interfaceStatus,
         ];
 
         $this->render('pages/vpn/wireguard-edit', $data);
@@ -837,6 +886,10 @@ class VpnController extends BaseController
 
     public function saveWireguardInterface(array $params = []): void
     {
+        if (!$this->validForm(['listen_port', 'mtu'])) {
+            $this->redirect('/vpn/wireguard');
+            return;
+        }
         $routeName = (string)($params['name'] ?? '');
         $isNew = $routeName === '';
         $name = $isNew ? trim((string)$this->post('name', '')) : $routeName;
@@ -912,7 +965,7 @@ class VpnController extends BaseController
         $interfaces[$name] = $wireguardInterface->toArray();
         $config->set('vpn.wireguard.interfaces', $interfaces);
 
-        if (!$config->has('vpn.wireguard.enabled')) {
+        if ($enabled) {
             $config->set('vpn.wireguard.enabled', true);
         }
 
@@ -938,6 +991,9 @@ class VpnController extends BaseController
         }
 
         unset($interfaces[$name]);
+        if (!$interfaces) {
+            $config->set('vpn.wireguard.enabled', false);
+        }
         $config->set('vpn.wireguard.interfaces', $interfaces);
 
         if ($this->configService->saveWorkingConfig($config)) {
@@ -963,8 +1019,8 @@ class VpnController extends BaseController
 
         $name = trim((string)$this->query('peer_name', ''));
         $publicKey = trim((string)$this->query('public_key', ''));
-        $privateKey = trim((string)$this->query('private_key', ''));
-        $presharedKey = trim((string)$this->query('preshared_key', ''));
+        $privateKey = '';
+        $presharedKey = '';
         $allowedIps = trim((string)$this->query('allowed_ips', '10.0.0.2/32'));
         $endpoint = trim((string)$this->query('endpoint', ''));
         $persistentKeepalive = (int)$this->query('persistent_keepalive', '25');
@@ -1005,6 +1061,10 @@ class VpnController extends BaseController
 
     public function saveWireguardPeer(array $params = []): void
     {
+        if (!$this->validForm(['persistent_keepalive'])) {
+            $this->redirect('/vpn/wireguard');
+            return;
+        }
         $interfaceName = (string)($params['name'] ?? '');
         $config = $this->configService->getWorkingConfig();
         $interfaces = $config->get('vpn.wireguard.interfaces', []);
@@ -1027,6 +1087,26 @@ class VpnController extends BaseController
             $publicKey = $this->wireGuardService->getPublicKey($privateKey);
         }
 
+        $generate = $this->post('generate', '');
+        if ($generate === 'keys' || $generate === 'psk') {
+            if ($generate === 'keys') {
+                $pair = $this->wireGuardService->generateKeyPair();
+                $privateKey = $pair['private_key'];
+                $publicKey = $pair['public_key'];
+            } else {
+                $presharedKey = $this->wireGuardService->generatePresharedKey();
+            }
+            $this->render('pages/vpn/wireguard-peer', [
+                'interfaceName' => $interfaceName,
+                'peer' => [
+                    'name' => $name, 'public_key' => $publicKey, 'private_key' => $privateKey,
+                    'preshared_key' => $presharedKey, 'allowed_ips' => $allowedIps,
+                    'endpoint' => $endpoint, 'persistent_keepalive' => $persistentKeepalive,
+                ],
+            ]);
+            return;
+        }
+
         $peer = WireGuardPeer::fromArray([])
             ->name($name)
             ->publicKey($publicKey)
@@ -1037,6 +1117,9 @@ class VpnController extends BaseController
             ->persistentKeepalive($persistentKeepalive);
 
         $errors = $peer->validate();
+        if ($name === '') {
+            $errors[] = 'Peer name required';
+        }
 
         if (!empty($errors)) {
             $this->flash('error', implode('. ', $errors));
@@ -1152,11 +1235,28 @@ class VpnController extends BaseController
         $host = (string)($_SERVER['HTTP_HOST'] ?? ($_SERVER['SERVER_NAME'] ?? ''));
         $host = preg_replace('/:\\d+$/', '', $host) ?? '';
         $serverEndpoint = trim((string)$this->query('endpoint', $host));
+        if (!VpnValidator::host($serverEndpoint) && !(
+            str_starts_with($serverEndpoint, '[') && str_ends_with($serverEndpoint, ']')
+            && filter_var(substr($serverEndpoint, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)
+        )) {
+            $this->flash('error', 'Invalid WireGuard server endpoint');
+            $this->redirect('/vpn/wireguard/' . urlencode($interfaceName));
+            return;
+        }
+        if (filter_var($serverEndpoint, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+            $serverEndpoint = '[' . $serverEndpoint . ']';
+        }
         $serverPort = (int)($interfaceConfig['listen_port'] ?? 51820);
         $dns = trim((string)($interfaceConfig['dns'] ?? ''));
 
         $peer = WireGuardPeer::fromArray($peerConfig);
-        $clientConfig = $peer->generateClientConfig($serverPublicKey, $serverEndpoint, $serverPort, $dns);
+        try {
+            $clientConfig = $peer->generateClientConfig($serverPublicKey, $serverEndpoint, $serverPort, $dns);
+        } catch (\InvalidArgumentException $error) {
+            $this->flash('error', $error->getMessage());
+            $this->redirect('/vpn/wireguard/' . urlencode($interfaceName));
+            return;
+        }
         $peerName = trim((string)($peerConfig['name'] ?? 'peer'));
         $safePeerName = preg_replace('/[^a-zA-Z0-9_-]+/', '-', $peerName) ?? 'peer';
         $safePeerName = trim($safePeerName, '-');
@@ -1165,12 +1265,27 @@ class VpnController extends BaseController
         }
         $filename = $interfaceName . '-' . $safePeerName . '.conf';
 
+        header('Cache-Control: no-store');
         header('Content-Type: text/plain; charset=utf-8');
         header('Content-Disposition: attachment; filename="' . $filename . '"');
         header('Content-Length: ' . strlen($clientConfig));
 
         echo $clientConfig;
         exit;
+    }
+
+    private function validForm(array $numbers): bool
+    {
+        foreach ($this->getPostData() as $name => $value) {
+            if (!is_string($value)
+                || (in_array($name, $numbers, true) && !preg_match('/\A(?:0|[1-9][0-9]{0,4})\z/', $value))
+                || (in_array($name, ['enabled', 'client_to_client'], true) && !in_array($value, ['0', '1'], true))
+                || (!in_array($name, ['push_routes', 'push_dns'], true) && preg_match('/[\x00-\x1f\x7f]/', $value))) {
+                $this->flash('error', 'Invalid VPN form value');
+                return false;
+            }
+        }
+        return true;
     }
 
     private function getDefaultTunnelConfig(): array
@@ -1281,6 +1396,8 @@ class VpnController extends BaseController
             'push_routes' => implode("\n", array_map('strval', $pushRoutes)),
             'push_dns' => implode(', ', array_map('strval', $pushDns)),
             'client_to_client' => (bool)($normalized['client_to_client'] ?? false),
+            'public_host' => (string)($normalized['public_host'] ?? ''),
+            'certificate_name' => (string)($normalized['certificate_name'] ?? $name),
             'remote_host' => (string)($normalized['remote_host'] ?? ''),
             'remote_port' => (int)($normalized['remote_port'] ?? 1194),
             'cipher' => (string)($normalized['cipher'] ?? 'AES-256-GCM'),
@@ -1334,10 +1451,6 @@ class VpnController extends BaseController
                 continue;
             }
 
-            if (filter_var($value, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
-                continue;
-            }
-
             $dnsServers[] = $value;
         }
 
@@ -1376,7 +1489,7 @@ class VpnController extends BaseController
 
     private function isValidOpenVpnName(string $name): bool
     {
-        return $name !== '' && (bool)preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*$/', $name);
+        return $name !== '' && (bool)preg_match('/\A[a-zA-Z][a-zA-Z0-9_-]{0,63}\z/', $name);
     }
 
     private function parseProposalList(string $value, string $fallback): array

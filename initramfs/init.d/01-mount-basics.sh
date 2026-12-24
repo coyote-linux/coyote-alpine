@@ -16,6 +16,8 @@ mount -t devtmpfs none /dev
 
 # Create device directories
 mkdir -p /dev/pts /dev/shm
+# Bash process substitution in wg-quick opens /dev/fd/N after switch_root.
+ln -snf /proc/self/fd /dev/fd || return 1
 
 # Mount devpts
 mount -t devpts none /dev/pts

@@ -281,24 +281,6 @@ class IpsecTunnel
      */
     public function validate(): array
     {
-        $errors = [];
-
-        if (empty($this->config['remote_address']) || $this->config['remote_address'] === '%any') {
-            // Remote address is usually required
-        }
-
-        if (empty($this->config['psk']) && $this->config['local_auth'] === 'psk') {
-            $errors[] = 'Pre-shared key is required for PSK authentication';
-        }
-
-        if (empty($this->config['local_ts'])) {
-            $errors[] = 'Local traffic selector (network) is required';
-        }
-
-        if (empty($this->config['remote_ts'])) {
-            $errors[] = 'Remote traffic selector (network) is required';
-        }
-
-        return $errors;
+        return (new SwanctlConfig())->validate(['tunnels' => [$this->name => $this->config]]);
     }
 }

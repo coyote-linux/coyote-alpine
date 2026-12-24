@@ -4,12 +4,11 @@
  * Coyote Linux CLI - Main command-line interface
  */
 
-require_once '/opt/coyote/lib/autoload.php';
+require_once dirname(__DIR__) . '/lib/autoload.php';
 
 use Coyote\Config\ConfigManager;
-use Coyote\Firewall\FirewallManager;
-use Coyote\Vpn\VpnManager;
-use Coyote\LoadBalancer\LoadBalancerManager;
+use Coyote\System\ConfigLock;
+use Coyote\System\FirmwareManager;
 
 /**
  * Display usage information
@@ -23,12 +22,12 @@ function showUsage(): void
     echo "Commands:\n";
     echo "  config load          Load configuration from persistent storage\n";
     echo "  config save          Save running configuration to persistent storage\n";
-    echo "  config show          Display current running configuration\n";
-    echo "  config validate      Validate current configuration\n";
+    echo "  config show          Display running configuration with secrets redacted\n";
+    echo "  config validate      Validate running configuration\n";
     echo "\n";
-    echo "  firewall status      Show firewall status\n";
-    echo "  vpn status           Show VPN tunnel status\n";
-    echo "  lb status            Show load balancer status\n";
+    echo "  firewall status      Show firewall status [--json] [--verbose]\n";
+    echo "  vpn status           Show VPN instance status [--verbose]\n";
+    echo "  lb status            Show load balancer status [--verbose]\n";
     echo "\n";
     echo "  status               Show system status\n";
     echo "  version              Show version information\n";
@@ -72,7 +71,7 @@ function showStatus(): void
  */
 function showVersion(): void
 {
-    echo "Coyote Linux 4.0.0\n";
+    echo "Coyote Linux " . (new FirmwareManager())->getCurrentVersion() . "\n";
     echo "Built on Alpine Linux\n";
 }
 
@@ -89,99 +88,91 @@ $subcommand = $args[1] ?? '';
 
 switch ($command) {
     case 'config':
-        $configManager = new ConfigManager();
+        $manager = new ConfigManager();
 
-        switch ($subcommand) {
-            case 'load':
-                try {
-                    $configManager->load();
-                    echo "Configuration loaded.\n";
-                } catch (\Exception $e) {
-                    echo "Error loading configuration: " . $e->getMessage() . "\n";
-                    exit(1);
+        try {
+            if ($subcommand === 'show' || $subcommand === 'validate') {
+                $running = $manager->loadRunning();
+                if (!$running) {
+                    throw new \RuntimeException('Running configuration unavailable');
                 }
-                break;
-
-            case 'save':
-                if ($configManager->save()) {
-                    echo "Configuration saved.\n";
+                if ($subcommand === 'show') {
+                    echo json_encode($running->redacted(), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . "\n";
                 } else {
-                    echo "Error saving configuration.\n";
-                    exit(1);
-                }
-                break;
-
-            case 'show':
-                $configManager->load();
-                $config = $configManager->getRunningConfig();
-                echo json_encode($config->toArray(), JSON_PRETTY_PRINT) . "\n";
-                break;
-
-            case 'validate':
-                $configManager->load();
-                $errors = $configManager->validate();
-                if (empty($errors)) {
-                    echo "Configuration is valid.\n";
-                } else {
-                    echo "Validation errors:\n";
-                    foreach ($errors as $error) {
-                        echo "  - {$error}\n";
+                    $errors = $manager->validate();
+                    if ($errors) {
+                        throw new \RuntimeException("Validation errors:\n  - " . implode("\n  - ", $errors));
                     }
-                    exit(1);
+                    echo "Configuration is valid.\n";
                 }
                 break;
+            }
 
-            default:
-                echo "Unknown config command: {$subcommand}\n";
-                exit(1);
+            ConfigLock::run(function () use ($manager, $subcommand) {
+                if (ConfigLock::pending()) {
+                    throw new \RuntimeException('Confirm or cancel the pending configuration first');
+                }
+
+                switch ($subcommand) {
+                    case 'load':
+                        $manager->load();
+                        echo "Configuration loaded.\n";
+                        break;
+
+                    case 'save':
+                        $running = $manager->loadRunning();
+                        if (!$running) {
+                            throw new \RuntimeException('Running configuration unavailable');
+                        }
+                        $errors = $manager->validate();
+                        if ($errors) {
+                            throw new \RuntimeException("Validation errors:\n  - " . implode("\n  - ", $errors));
+                        }
+                        if ($manager->hasPersistentConfig()) {
+                            $saved = $manager->readPersistent();
+                            foreach (['users', 'system.root_password_hash'] as $key) {
+                                if ($running->get($key) !== $saved->get($key)) {
+                                    throw new \RuntimeException('Use the dedicated password change workflow to update credentials');
+                                }
+                            }
+                            $name = 'pre-save-' . date('Y-m-d-His') . '-' . bin2hex(random_bytes(3));
+                            if (!$manager->backup($name)) {
+                                throw new \RuntimeException('Cannot create a backup before saving');
+                            }
+                            echo "Backup created: {$name}\n";
+                        }
+                        if (!$manager->save()) {
+                            throw new \RuntimeException('Cannot save configuration');
+                        }
+                        echo "Configuration saved.\n";
+                        break;
+
+                    case 'recover':
+                        if ($manager->recover()) {
+                            echo "Recovery configuration validated and installed.\n";
+                        }
+                        break;
+
+                    default:
+                        throw new \InvalidArgumentException("Unknown config command: {$subcommand}");
+                }
+            });
+        } catch (\Throwable $e) {
+            fwrite(STDERR, "Configuration error: " . $e->getMessage() . "\n");
+            exit(1);
         }
         break;
 
     case 'firewall':
-        $fwManager = new FirewallManager();
-        switch ($subcommand) {
-            case 'status':
-                $status = $fwManager->getStatus();
-                echo "Firewall Status\n";
-                echo "===============\n";
-                echo "Enabled: " . ($status['enabled'] ? "Yes" : "No") . "\n";
-                echo "Active Connections: " . ($status['connections']['count'] ?? 0) . "\n";
-                break;
-            default:
-                echo "Unknown firewall command: {$subcommand}\n";
-                exit(1);
-        }
-        break;
-
     case 'vpn':
-        $vpnManager = new VpnManager();
-        switch ($subcommand) {
-            case 'status':
-                $status = $vpnManager->getStatus();
-                echo "VPN Status\n";
-                echo "==========\n";
-                echo "StrongSwan Running: " . ($status['ipsec']['running'] ? "Yes" : "No") . "\n";
-                break;
-            default:
-                echo "Unknown vpn command: {$subcommand}\n";
-                exit(1);
-        }
-        break;
-
     case 'lb':
-        $lbManager = new LoadBalancerManager();
-        switch ($subcommand) {
-            case 'status':
-                $status = $lbManager->getStatus();
-                echo "Load Balancer Status\n";
-                echo "====================\n";
-                echo "Enabled: " . ($status['enabled'] ? "Yes" : "No") . "\n";
-                echo "HAProxy Running: " . ($status['running'] ? "Yes" : "No") . "\n";
-                break;
-            default:
-                echo "Unknown lb command: {$subcommand}\n";
-                exit(1);
+        if ($subcommand !== 'status') {
+            fwrite(STDERR, "Unknown {$command} command: {$subcommand}\n");
+            exit(1);
         }
+        // Keep the CLI and the standalone utilities on the same read-only path.
+        $script = $command === 'firewall' ? 'fw-status' : $command . '-status';
+        require __DIR__ . '/' . $script;
         break;
 
     case 'status':

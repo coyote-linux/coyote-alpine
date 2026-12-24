@@ -5,7 +5,9 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
 $forcePasswordChange = $forcePasswordChange ?? false;
 ?>
 
-<?php if (!$forcePasswordChange && $applyStatus['pending']): ?>
+<?php if (!$forcePasswordChange && ($applyStatus['recovering'] ?? false)): ?>
+<div class="alert alert-danger">Configuration recovery is in progress. The watchdog will retry automatically.</div>
+<?php elseif (!$forcePasswordChange && $applyStatus['pending']): ?>
 <div class="apply-countdown-overlay" id="countdown-overlay">
     <div class="apply-countdown-modal">
         <h3>Configuration Applied</h3>
@@ -16,9 +18,11 @@ $forcePasswordChange = $forcePasswordChange ?? false;
         <p>If you don't confirm, the previous configuration will be restored automatically.</p>
         <div class="countdown-actions">
             <form method="post" action="/system/config/confirm" style="display: inline;">
+                <input type="hidden" name="transaction" value="<?= htmlspecialchars($applyStatus['transaction']) ?>">
                 <button type="submit" class="btn btn-primary btn-large">Confirm &amp; Save</button>
             </form>
             <form method="post" action="/system/config/cancel" style="display: inline;">
+                <input type="hidden" name="transaction" value="<?= htmlspecialchars($applyStatus['transaction']) ?>">
                 <button type="submit" class="btn btn-danger">Cancel &amp; Rollback</button>
             </form>
         </div>
@@ -45,7 +49,7 @@ $forcePasswordChange = $forcePasswordChange ?? false;
 <?php endif; ?>
 
 <?php if ($forcePasswordChange): ?>
-<div class="alert alert-warning">You must set new admin and root passwords before continuing. The default password cannot be used.</div>
+<div class="alert alert-warning">Your WebAdmin password also grants local root access. Choose a separate WebAdmin password to continue.</div>
 <?php endif; ?>
 
 <div class="dashboard-grid">
@@ -53,11 +57,11 @@ $forcePasswordChange = $forcePasswordChange ?? false;
     <div class="card apply-config-card <?= $applyStatus['requiresCountdown'] ? 'countdown-required' : 'no-countdown' ?>">
         <h3>Pending Configuration Changes</h3>
         <?php if ($applyStatus['requiresCountdown']): ?>
-        <p>You have uncommitted changes that include <strong>network settings</strong>.</p>
+        <p>The shared draft requires confirmation.</p>
         <p class="countdown-warning">These changes could affect remote access. After applying, you will have <strong>60 seconds</strong> to confirm before automatic rollback.</p>
         <?php else: ?>
         <p>You have uncommitted changes that have not been applied to the system.</p>
-        <p class="safe-apply-note">These changes are safe and will be applied immediately.</p>
+        <p class="safe-apply-note">Apply Configuration will activate and save the entire draft without a countdown.</p>
         <?php endif; ?>
         <div class="apply-actions">
             <form method="post" action="/system/config/apply" style="display: inline;">
@@ -97,10 +101,15 @@ $forcePasswordChange = $forcePasswordChange ?? false;
             <div class="form-group">
                 <label for="nameservers">DNS Servers</label>
                 <input type="text" id="nameservers" name="nameservers" value="<?= htmlspecialchars(implode(', ', $nameservers ?? ['1.1.1.1'])) ?>" placeholder="1.1.1.1, 8.8.8.8">
-                <small>Comma-separated list of DNS server IP addresses</small>
+                <small>Separate addresses with commas. Clear the field to use DNS from a DHCP interface. Configure DNS for clients separately.</small>
+            </div>
+            <div class="form-group">
+                <label for="ssh_port">SSH port</label>
+                <input type="number" id="ssh_port" name="ssh_port" min="1" max="65535" required value="<?= (int)($sshPort ?? 22) ?>">
+                <small>Changing the port moves the SSH listener and its <a href="/firewall/access">access rules</a>. Port 443 is reserved for HTTPS.</small>
             </div>
             <button type="submit" class="btn btn-primary">Save Changes</button>
-            <small class="form-note">Changes are saved but not applied until you click "Apply Configuration"</small>
+            <small class="form-note">Save updates the shared draft. Choose Apply Configuration to activate it before rebooting.</small>
         </form>
     </div>
 
@@ -120,18 +129,15 @@ $forcePasswordChange = $forcePasswordChange ?? false;
             <div class="form-row">
                 <div class="form-group">
                     <label for="syslog_remote_port">Port</label>
-                    <input type="number" id="syslog_remote_port" name="syslog_remote_port" value="<?= htmlspecialchars($syslogRemotePort ?? '514') ?>" placeholder="514">
+                    <input type="number" id="syslog_remote_port" min="1" max="65535" required name="syslog_remote_port" value="<?= htmlspecialchars($syslogRemotePort ?? '514') ?>" placeholder="514">
                 </div>
                 <div class="form-group">
-                    <label for="syslog_remote_protocol">Protocol</label>
-                    <select id="syslog_remote_protocol" name="syslog_remote_protocol">
-                        <option value="udp" <?= ($syslogRemoteProtocol ?? 'udp') === 'udp' ? 'selected' : '' ?>>UDP</option>
-                        <option value="tcp" <?= ($syslogRemoteProtocol ?? 'udp') === 'tcp' ? 'selected' : '' ?>>TCP</option>
-                    </select>
+                    <label>Protocol</label>
+                    <span>UDP</span>
                 </div>
             </div>
             <button type="submit" class="btn btn-primary">Save Changes</button>
-            <small class="form-note">Changes are saved but not applied until you click "Apply Configuration"</small>
+            <small class="form-note">Save updates the shared draft. Choose Apply Configuration to activate it before rebooting.</small>
         </form>
     </div>
 
@@ -150,32 +156,29 @@ $forcePasswordChange = $forcePasswordChange ?? false;
                 <small>Comma-separated list of NTP server hostnames or IP addresses</small>
             </div>
             <button type="submit" class="btn btn-primary">Save Changes</button>
-            <small class="form-note">Changes are saved but not applied until you click "Apply Configuration"</small>
+            <small class="form-note">Save updates the shared draft. Choose Apply Configuration to activate it before rebooting.</small>
         </form>
     </div>
 
     <?php endif; ?>
 
     <div class="card" id="password">
-        <h3><?= $forcePasswordChange ? 'Set Admin and Root Password' : 'Change Admin and Root Password' ?></h3>
+        <h3>Change WebAdmin Password</h3>
         <form method="post" action="/system/password">
-            <?php if (!$forcePasswordChange): ?>
             <div class="form-group">
-                <label for="current_password">Current Password</label>
-                <input type="password" id="current_password" name="current_password" placeholder="Required once an admin password is set">
-                <small>Required when an admin password already exists</small>
+                <label for="current_password">Current Admin Password</label>
+                <input type="password" id="current_password" name="current_password" autocomplete="current-password" required>
             </div>
-            <?php endif; ?>
             <div class="form-group">
-                <label for="new_password">New Password</label>
-                <input type="password" id="new_password" name="new_password" required minlength="8" autofocus>
-                <small>Minimum 8 characters. This password is used for WebAdmin admin login and the local root account.</small>
+                <label for="new_password">New Admin Password</label>
+                <input type="password" id="new_password" name="new_password" autocomplete="new-password" required minlength="12" maxlength="72">
+                <small>Use 12–72 bytes. This changes only WebAdmin access and signs you out on all devices.</small>
             </div>
             <div class="form-group">
                 <label for="confirm_password">Confirm New Password</label>
-                <input type="password" id="confirm_password" name="confirm_password" required minlength="8">
+                <input type="password" id="confirm_password" name="confirm_password" autocomplete="new-password" required minlength="12" maxlength="72">
             </div>
-            <button type="submit" class="btn btn-primary"><?= $forcePasswordChange ? 'Set Passwords' : 'Change Passwords' ?></button>
+            <button type="submit" class="btn btn-primary">Change Password and Sign Out</button>
         </form>
     </div>
 
@@ -183,19 +186,22 @@ $forcePasswordChange = $forcePasswordChange ?? false;
 
     <div class="card">
         <h3>Backup Configuration</h3>
-        <p>Create a backup of the current configuration or download it as a file.</p>
+        <p>Backups contain the saved settings and secrets. They exclude pending edits and separate certificate files.</p>
         <form method="post" action="/system/backup" style="display: inline;">
             <button type="submit" class="btn btn-primary">Create Backup</button>
         </form>
-        <a href="/system/backup/download" class="btn btn-primary">Download Config</a>
+        <form method="post" action="/system/backup/download" style="display: inline;">
+            <button type="submit" class="btn btn-primary" data-confirm="This backup contains passwords or keys. Store it securely. Continue?">Download Saved Config (includes secrets)</button>
+        </form>
 
         <h4 style="margin-top: 1.5rem;">Restore Configuration</h4>
+        <p>Restoring replaces the shared draft and keeps current login credentials. Choose Apply Configuration to activate it.</p>
         <form method="post" action="/system/restore/upload" enctype="multipart/form-data">
             <div class="form-group">
                 <label for="config_file">Upload Configuration File</label>
                 <input type="file" id="config_file" name="config_file" accept=".json">
             </div>
-            <button type="submit" class="btn btn-primary" data-confirm="This will replace your current configuration. Continue?">Upload &amp; Restore</button>
+            <button type="submit" class="btn btn-primary" data-confirm="Replace the shared draft with the uploaded settings and keep current login credentials?">Upload &amp; Stage Restore</button>
         </form>
 
         <?php if (!empty($backups)): ?>
@@ -218,7 +224,7 @@ $forcePasswordChange = $forcePasswordChange ?? false;
                     <td>
                         <form method="post" action="/system/restore" style="display: inline;">
                             <input type="hidden" name="backup_name" value="<?= htmlspecialchars($backup['name']) ?>">
-                            <button type="submit" class="btn btn-small" data-confirm="Restore configuration from <?= htmlspecialchars($backup['name']) ?>?">Restore</button>
+                            <button type="submit" class="btn btn-small" data-confirm="Replace the shared draft with this backup and keep current login credentials?">Stage Restore</button>
                         </form>
                         <form method="post" action="/system/backup/delete" style="display: inline;">
                             <input type="hidden" name="backup_name" value="<?= htmlspecialchars($backup['name']) ?>">

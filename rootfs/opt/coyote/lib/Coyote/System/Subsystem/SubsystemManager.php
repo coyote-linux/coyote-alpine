@@ -38,7 +38,9 @@ class SubsystemManager
         $this->register(new DhcpSubsystem());
         $this->register(new NtpSubsystem());
         $this->register(new FirewallSubsystem());
+        $this->register(new SshSubsystem());
         $this->register(new VpnSubsystem());
+        $this->register(new LoadBalancerSubsystem());
     }
 
     /**
@@ -87,10 +89,16 @@ class SubsystemManager
 
         foreach ($this->subsystems as $subsystem) {
             if ($subsystem->hasChanges($working, $running)) {
-                $changed[] = $subsystem;
+                $changed[$subsystem->getName()] = $subsystem;
             }
         }
 
+        // Release the previous DHCP lease before installing static resolvers.
+        // In automatic mode clear static settings before starting the new client.
+        if (isset($changed['network'], $changed['dns']) && $changed['dns'] instanceof DnsSubsystem
+            && $changed['dns']->resolveNameservers($working)) {
+            $changed = ['network' => $changed['network'], 'dns' => $changed['dns']] + $changed;
+        }
         return $changed;
     }
 
@@ -114,6 +122,16 @@ class SubsystemManager
         return false;
     }
 
+    /** Perform read-only checks before any live network mutation. */
+    public function preflight(array $working, array $running): void
+    {
+        foreach ($this->getChangedSubsystems($working, $running) as $subsystem) {
+            if (is_callable([$subsystem, 'preflight'])) {
+                $subsystem->preflight($working);
+            }
+        }
+    }
+
     /**
      * Apply only the subsystems that have changes.
      *
@@ -121,7 +139,7 @@ class SubsystemManager
      * @param array $running Current running configuration
      * @return array{success: bool, message: string, results: array, requiresCountdown: bool}
      */
-    public function applyChanges(array $working, array $running): array
+    public function applyChanges(array $working, array $running, bool $recovering = false): array
     {
         $changed = $this->getChangedSubsystems($working, $running);
 
@@ -148,7 +166,15 @@ class SubsystemManager
             $name = $subsystem->getName();
             $this->logger->debug("Applying subsystem: {$name}");
 
-            $result = $subsystem->apply($working);
+            try {
+                $result = match (true) {
+                    $subsystem instanceof NetworkSubsystem => $subsystem->apply($working, $running),
+                    $subsystem instanceof DnsSubsystem => $subsystem->apply($working, !isset($changed['network'])),
+                    default => $subsystem->apply($working),
+                };
+            } catch (\Throwable $error) {
+                $result = ['success' => false, 'message' => $error->getMessage()];
+            }
             $results[$name] = $result;
 
             if (!$result['success']) {
@@ -166,6 +192,10 @@ class SubsystemManager
                     }
                 } else {
                     $errorDetails[] = "[{$name}] " . ($result['message'] ?? 'Unknown error');
+                }
+                // Stop new mutations on failure. Recovery still attempts every affected subsystem.
+                if (!$recovering) {
+                    break;
                 }
             } else {
                 $this->logger->info("Subsystem {$name} applied successfully");

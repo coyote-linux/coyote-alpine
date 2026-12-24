@@ -1,5 +1,8 @@
 # Coyote Linux 4 Web Admin Implementation Plan
 
+> Historical design plan. See the [current feature list](../README.md#managed-features)
+> and [administrator guide](administration.md) for the implemented behavior.
+
 ## Executive Summary
 
 This document outlines the plan to implement full configuration editing capabilities in the Coyote Linux 4 web admin interface. The goal is to bring forward all functionality from Coyote 3 while adding new features for v4.

@@ -3,6 +3,7 @@
 namespace Coyote\WebAdmin\Controller;
 
 use Coyote\System\Network;
+use Coyote\Firewall\NftNatService;
 use Coyote\WebAdmin\Service\ConfigService;
 use Coyote\WebAdmin\Service\ApplyService;
 
@@ -137,69 +138,31 @@ class NatController extends BaseController
         $comment = trim($this->post('comment', ''));
         $enabled = $this->post('enabled', '') === '1';
 
-        // Use external port as internal port if not specified
-        if (empty($internalPort)) {
-            $internalPort = $externalPort;
-        }
-
-        // Validation
-        $errors = [];
-
-        if (!in_array($protocol, ['tcp', 'udp', 'both'])) {
-            $errors[] = 'Invalid protocol';
-        }
-
-        if (empty($externalPort) || !is_numeric($externalPort)) {
-            $errors[] = 'External port is required and must be a number';
-        } elseif ((int)$externalPort < 1 || (int)$externalPort > 65535) {
-            $errors[] = 'External port must be between 1 and 65535';
-        }
-
-        if (empty($internalIp)) {
-            $errors[] = 'Internal IP address is required';
-        } elseif (!filter_var($internalIp, FILTER_VALIDATE_IP)) {
-            $errors[] = 'Invalid internal IP address';
-        }
-
-        if (!empty($internalPort)) {
-            if (!is_numeric($internalPort)) {
-                $errors[] = 'Internal port must be a number';
-            } elseif ((int)$internalPort < 1 || (int)$internalPort > 65535) {
-                $errors[] = 'Internal port must be between 1 and 65535';
-            }
-        }
-
-        // Validate source if provided (should be IP or CIDR)
-        if (!empty($source)) {
-            if (!$this->isValidIpOrCidr($source)) {
-                $errors[] = 'Invalid source address. Use IP address or CIDR notation (e.g., 192.168.1.0/24)';
-            }
-        }
-
-        if (!empty($errors)) {
-            $this->flash('error', implode('. ', $errors));
-            $this->redirect($isNew ? '/nat/forward/new' : '/nat/forward/' . $id);
-            return;
-        }
-
-        // Build forward entry
         $forward = [
             'enabled' => $enabled,
             'protocol' => $protocol,
-            'external_port' => (int)$externalPort,
+            'external_port' => $externalPort,
             'internal_ip' => $internalIp,
-            'internal_port' => (int)$internalPort,
+            'internal_port' => $internalPort === '' ? $externalPort : $internalPort,
         ];
-
-        if (!empty($interface)) {
+        if ($interface !== '') {
             $forward['interface'] = $interface;
         }
-        if (!empty($source)) {
-            $forward['source'] = $source;
+        if ($source !== '') {
+            $forward['source'] = str_contains($source, ',') ? array_map('trim', explode(',', $source)) : $source;
         }
-        if (!empty($comment)) {
+        if ($comment !== '') {
             $forward['comment'] = $comment;
         }
+
+        $errors = (new NftNatService())->validatePortForward($forward);
+        if ($errors) {
+            $this->flash('error', implode(' ', $errors));
+            $this->redirect($isNew ? '/nat/forward/new' : '/nat/forward/' . $id);
+            return;
+        }
+        $forward['external_port'] = (int)$forward['external_port'];
+        $forward['internal_port'] = (int)$forward['internal_port'];
 
         // Save to config
         $config = $this->configService->getWorkingConfig();

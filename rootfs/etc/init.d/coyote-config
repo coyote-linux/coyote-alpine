@@ -1,11 +1,4 @@
 #!/sbin/openrc-run
-#
-# Coyote Linux configuration application service
-#
-# This service applies the Coyote configuration including network setup.
-# It provides the 'networking' service so other services can depend on it.
-#
-
 description="Apply Coyote Linux configuration"
 
 depend() {
@@ -14,157 +7,63 @@ depend() {
     before coyote-webadmin
 }
 
+mount_configuration() {
+    mountpoint -q /mnt/config && return 0
+    # Never select an unrelated disk's second partition.
+    local boot
+    boot=$(awk '$2 == "/mnt/boot" {print $1; exit}' /proc/mounts)
+    case "$boot" in
+        /dev/*1) mount -t ext4 -o ro,nodev,nosuid,noexec "$(echo "$boot" | sed 's/1$/2/')" /mnt/config ;;
+        *) eerror "Cannot identify configuration partition for $boot"; return 1 ;;
+    esac
+}
+
+prepare_storage() {
+    local dir backup
+    mkdir -p /mnt/config/root/.ssh /mnt/config/ssl /mnt/config/dhcp || return 1
+    chmod 700 /mnt/config/root /mnt/config/root/.ssh /mnt/config/ssl || return 1
+    if [ -f /mnt/config/dropbear/authorized_keys ]; then
+        ln -sf /mnt/config/dropbear/authorized_keys /mnt/config/root/.ssh/authorized_keys || return 1
+    fi
+    for dir in /mnt/config/backups /mnt/config/firmware-staging; do
+        [ ! -L "$dir" ] && mkdir -p "$dir" && chown lighttpd:lighttpd "$dir" && chmod 700 "$dir" || return 1
+    done
+    for backup in /mnt/config/backups/*.json; do
+        [ -f "$backup" ] || continue
+        [ ! -L "$backup" ] && chown lighttpd:lighttpd "$backup" && chmod 600 "$backup" || return 1
+    done
+    if [ -f /mnt/config/system.json ]; then
+        [ ! -L /mnt/config/system.json ] && chown root:lighttpd /mnt/config/system.json &&
+            chmod 640 /mnt/config/system.json || return 1
+    fi
+}
+
+configure_appliance() {
+    local dir result=0
+    mount_configuration || return 1
+    for dir in /tmp/running-config /tmp/working-config /run/coyote-auth; do
+        checkpath --directory --owner lighttpd:lighttpd --mode 0700 "$dir" || return 1
+    done
+    checkpath --file --owner lighttpd:lighttpd --mode 0600 /tmp/running-config/config.lock || return 1
+    mount -o remount,rw /mnt/config || return 1
+    prepare_storage || result=1
+    mount -o remount,ro /mnt/config || return 1
+    [ "$result" = 0 ] || return 1
+    if [ -e /mnt/config/.recovery-candidate.json ]; then
+        /opt/coyote/bin/coyote-cli config recover || ewarn "Recovery candidate rejected. Retaining saved configuration."
+    fi
+    /opt/coyote/bin/coyote-enroll || return 1
+    local lease=/var/lib/misc/dnsmasq.leases
+    mkdir -p /var/lib/misc || return 1
+    if [ -f /mnt/config/dhcp/dnsmasq.leases ]; then
+        cp /mnt/config/dhcp/dnsmasq.leases "$lease" || return 1
+    fi
+    checkpath --file --owner dnsmasq:dnsmasq --mode 0644 "$lease" || return 1
+    /opt/coyote/bin/apply-config
+}
+
 start() {
     ebegin "Applying Coyote Linux configuration"
-
-    setup_dhcp_lease_state
-
-    # Apply system configuration (includes network setup, mounts config partition)
-    /opt/coyote/bin/apply-config
-
-    # Set up persistent directories now that config partition is mounted
-    # /root is a symlink to /mnt/config/root for persistent home
-    setup_persistent_dirs
-
-    # Set up web admin write permissions
-    setup_webadmin_permissions
-
-    eend $?
-}
-
-setup_dhcp_lease_state() {
-    local runtime_dir="/var/lib/misc"
-    local runtime_lease="${runtime_dir}/dnsmasq.leases"
-    local persistent_lease="/mnt/config/dhcp/dnsmasq.leases"
-
-    mkdir -p "$runtime_dir"
-    chmod 755 "$runtime_dir" 2>/dev/null || true
-
-    if [ -f "$persistent_lease" ]; then
-        cp "$persistent_lease" "$runtime_lease" 2>/dev/null || true
-    elif [ ! -f "$runtime_lease" ]; then
-        : > "$runtime_lease" 2>/dev/null || true
-    fi
-
-    chown dnsmasq:dnsmasq "$runtime_lease" 2>/dev/null || true
-    chmod 644 "$runtime_lease" 2>/dev/null || true
-}
-
-# Create persistent directories on config partition
-setup_persistent_dirs() {
-    # Check if config partition is mounted
-    if ! mountpoint -q /mnt/config 2>/dev/null; then
-        ewarn "Config partition not mounted, skipping persistent directory setup"
-        return 0
-    fi
-
-    local need_write=false
-
-    # Check if directories need to be created
-    [ ! -d /mnt/config/root ] && need_write=true
-    [ ! -d /mnt/config/ssl ] && need_write=true
-    [ ! -d /mnt/config/dhcp ] && need_write=true
-    [ ! -d /mnt/config/firmware-staging ] && need_write=true
-
-    if [ "$need_write" = "true" ]; then
-        einfo "Creating persistent directories..."
-        mount -o remount,rw /mnt/config 2>/dev/null || {
-            ewarn "Cannot remount config partition read-write"
-            return 0
-        }
-
-        # Create root home directory
-        if [ ! -d /mnt/config/root ]; then
-            mkdir -p /mnt/config/root
-            chmod 700 /mnt/config/root
-        fi
-
-        # Create .ssh directory for root
-        if [ ! -d /mnt/config/root/.ssh ]; then
-            mkdir -p /mnt/config/root/.ssh
-            chmod 700 /mnt/config/root/.ssh
-        fi
-
-        # Create SSL certificate directory
-        if [ ! -d /mnt/config/ssl ]; then
-            mkdir -p /mnt/config/ssl
-            chmod 700 /mnt/config/ssl
-        fi
-
-        if [ ! -d /mnt/config/dhcp ]; then
-            mkdir -p /mnt/config/dhcp
-            chmod 755 /mnt/config/dhcp
-        fi
-
-        if [ ! -d /mnt/config/firmware-staging ]; then
-            mkdir -p /mnt/config/firmware-staging
-            chmod 755 /mnt/config/firmware-staging
-        fi
-
-        mount -o remount,ro /mnt/config 2>/dev/null || true
-    fi
-}
-
-# Set up permissions for web admin to write configuration
-setup_webadmin_permissions() {
-    # Create running-config directory with lighttpd ownership
-    # This holds the configuration currently applied to the system
-    if [ ! -d /tmp/running-config ]; then
-        mkdir -p /tmp/running-config
-    fi
-    chown lighttpd:lighttpd /tmp/running-config
-    chmod 755 /tmp/running-config
-
-    # Create working-config directory with lighttpd ownership
-    # This holds uncommitted changes made in the web admin
-    if [ ! -d /tmp/working-config ]; then
-        mkdir -p /tmp/working-config
-    fi
-    chown lighttpd:lighttpd /tmp/working-config
-    chmod 755 /tmp/working-config
-
-    # If running-config file exists (created by apply-config), make it writable
-    if [ -f /tmp/running-config/system.json ]; then
-        chown lighttpd:lighttpd /tmp/running-config/system.json
-        chmod 644 /tmp/running-config/system.json
-    fi
-
-    # Set permissions on persistent config for web admin writes
-    # Config partition must be mounted
-    if mountpoint -q /mnt/config 2>/dev/null; then
-        # Temporarily remount rw to fix permissions
-        mount -o remount,rw /mnt/config 2>/dev/null || return 0
-
-        # Make system.json writable by lighttpd if it exists
-        if [ -f /mnt/config/system.json ]; then
-            chown lighttpd:lighttpd /mnt/config/system.json
-            chmod 644 /mnt/config/system.json
-        fi
-
-        # Create and set permissions on backups directory
-        if [ ! -d /mnt/config/backups ]; then
-            mkdir -p /mnt/config/backups
-        fi
-        chown lighttpd:lighttpd /mnt/config/backups
-        chmod 755 /mnt/config/backups
-
-        if [ ! -d /mnt/config/firmware-staging ]; then
-            mkdir -p /mnt/config/firmware-staging
-        fi
-        chown lighttpd:lighttpd /mnt/config/firmware-staging
-        chmod 755 /mnt/config/firmware-staging
-
-        mount -o remount,ro /mnt/config 2>/dev/null || true
-    fi
-}
-
-stop() {
-    ebegin "Stopping Coyote configuration"
-    eend 0
-}
-
-reload() {
-    ebegin "Reloading Coyote configuration"
-    /opt/coyote/bin/apply-config
+    configure_appliance
     eend $?
 }

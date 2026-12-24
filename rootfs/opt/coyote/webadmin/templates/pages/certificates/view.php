@@ -119,10 +119,14 @@ if (is_array($info) && isset($info['san']) && is_array($info['san'])) {
 
     <div class="card full-width">
         <h3>PEM Content</h3>
+        <?php if ($content === ''): ?>
+        <p>Private key material is hidden.</p>
+        <?php else: ?>
         <div class="form-actions">
             <button type="button" class="btn btn-small" onclick="navigator.clipboard.writeText(document.getElementById('pem-content').textContent)">Copy</button>
         </div>
         <pre><code id="pem-content"><?= htmlspecialchars($content) ?></code></pre>
+        <?php endif; ?>
     </div>
 
     <div class="card full-width">

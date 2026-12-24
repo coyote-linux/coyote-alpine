@@ -18,7 +18,8 @@ check_cdrom_devices() {
         mount -o ro "$dev" "$MEDIA_MNT" 2>/dev/null || continue
 
         if [ -f "${MEDIA_MNT}/coyote.marker" ]; then
-            local marker=$(cat "${MEDIA_MNT}/coyote.marker" 2>/dev/null)
+            local marker
+            marker=$(cat "${MEDIA_MNT}/coyote.marker" 2>/dev/null)
             if [ "$marker" = "COYOTE_INSTALLER" ]; then
                 INSTALLER_MEDIA="$dev"
                 INSTALLER_MEDIA_TYPE="cdrom"
@@ -47,7 +48,8 @@ check_disk_devices() {
         mount -o ro "$dev" "$MEDIA_MNT" 2>/dev/null || continue
 
         if [ -f "${MEDIA_MNT}/coyote.marker" ]; then
-            local marker=$(cat "${MEDIA_MNT}/coyote.marker" 2>/dev/null)
+            local marker
+            marker=$(cat "${MEDIA_MNT}/coyote.marker" 2>/dev/null)
             if [ "$marker" = "COYOTE_INSTALLER" ]; then
                 INSTALLER_MEDIA="$dev"
                 INSTALLER_MEDIA_TYPE="disk"
@@ -87,24 +89,16 @@ fi
 
 log "Found installer rootfs: $SQUASHFS_PATH"
 
-# Verify firmware signature before mounting
-if [ -f "${SQUASHFS_PATH}.sig" ]; then
-    log "Verifying firmware signature..."
-    if [ -x /bin/verify-signature ]; then
-        if verify-signature "$SQUASHFS_PATH"; then
-            log "Firmware signature: VALID"
-        else
-            warn "Firmware signature: INVALID"
-            warn "Proceeding anyway (installer mode)"
-            # In installer mode, we warn but continue
-            # The installed system will do strict verification
-        fi
-    else
-        warn "Signature verification not available"
+# Authenticate the installer root before it can execute, along with the boot
+# files on this media and the distinct system initramfs copied to the target.
+for artifact in "$SQUASHFS_PATH" "$MEDIA_MNT/boot/vmlinuz" \
+    "$MEDIA_MNT/boot/initramfs.gz" "$MEDIA_MNT/boot/initramfs-system.gz"; do
+    if ! /bin/verify-artifact "$artifact"; then
+        error "Installer media verification failed: $artifact"
+        return 1
     fi
-else
-    log "No signature file found (unsigned firmware)"
-fi
+done
+log "Installer firmware and boot files verified"
 
 # Mount the squashfs (read-only base)
 # /mnt/squashfs should already exist from initramfs build

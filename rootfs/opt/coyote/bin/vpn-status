@@ -1,70 +1,61 @@
 #!/usr/bin/env php
 <?php
-/**
- * Coyote Linux - VPN Status
- */
 
-require_once '/opt/coyote/lib/autoload.php';
+require_once dirname(__DIR__) . '/lib/autoload.php';
 
+use Coyote\System\ConsoleStatus;
+use Coyote\Vpn\VpnActivation;
 use Coyote\Vpn\VpnManager;
 
-$manager = new VpnManager();
+$verbose = in_array('--verbose', $argv, true) || in_array('-v', $argv, true);
+$config = ConsoleStatus::running()->get('vpn', []);
+$status = (new VpnManager($config))->getStatus();
+$ipsec = $status['ipsec'];
+$wgAvailable = VpnActivation::available('wireguard');
+$openvpnAvailable = VpnActivation::available('openvpn');
+$healthy = $ipsec['available'] || $wgAvailable || $openvpnAvailable;
 
-echo "Coyote VPN Status\n";
-echo "=================\n\n";
+echo "Coyote VPN Status\n=================\n\n";
 
-$status = $manager->getStatus();
-
-echo "StrongSwan Running: " . ($status['ipsec']['running'] ? "Yes" : "No") . "\n\n";
-
-echo "IPSec Tunnels:\n";
-echo str_repeat('-', 70) . "\n";
-printf("%-20s %-20s %-15s %s\n", "Name", "Remote", "Status", "Traffic");
-echo str_repeat('-', 70) . "\n";
-
-$tunnels = $manager->getTunnelStatus();
-
-if (empty($tunnels)) {
-    echo "No tunnels configured.\n";
-} else {
-    foreach ($tunnels as $name => $tunnel) {
-        $statusColor = $tunnel['connected'] ? "\033[32m" : "\033[31m";
-        $statusText = $tunnel['status'];
-
-        $traffic = '';
-        if ($tunnel['bytes_in'] > 0 || $tunnel['bytes_out'] > 0) {
-            $traffic = formatBytes($tunnel['bytes_in']) . " in / " . formatBytes($tunnel['bytes_out']) . " out";
-        }
-
-        printf("%-20s %-20s %s%-15s\033[0m %s\n",
-            $name,
-            $tunnel['remote'],
-            $statusColor,
-            $statusText,
-            $traffic
-        );
+// Activation only starts strongSwan when at least one tunnel is enabled.
+$wanted = (bool)array_filter($status['tunnels'], static fn($tunnel) => $tunnel['enabled']);
+$running = $ipsec['available'] ? $ipsec['running'] : null;
+if (!ConsoleStatus::report('IPsec (strongSwan)', $wanted, $running) && ($wanted || $ipsec['available'])) {
+    $healthy = false;
+}
+foreach ($status['tunnels'] as $name => $tunnel) {
+    $active = $tunnel['available'] ? $tunnel['connected'] : null;
+    $detail = $verbose ? 'remote=' . $tunnel['remote'] : '';
+    if ($active) {
+        $detail = "IKE established, {$tunnel['bytes_in']} bytes in, {$tunnel['bytes_out']} bytes out " . $detail;
+    }
+    // On-demand connections may be loaded but idle until traffic arrives.
+    if ($tunnel['state'] === 'idle') {
+        echo ConsoleStatus::text("  $name: idle (configured: yes, active: no) $detail") . "\n";
+    } elseif (!ConsoleStatus::report("  $name", $tunnel['enabled'], $active, trim($detail))) {
+        $healthy = false;
     }
 }
 
-if (in_array('--verbose', $argv) || in_array('-v', $argv)) {
-    echo "\n\n=== Connection Details ===\n\n";
-    $strongswan = $manager->getStrongSwanService();
-    $connections = $strongswan->listConnections();
-    foreach ($connections as $line) {
-        echo $line . "\n";
+echo "\nWireGuard interfaces: " . count($config['wireguard']['interfaces'] ?? []) . " configured"
+    . ($wgAvailable ? '' : ', runtime unavailable') . "\n";
+foreach ($status['wireguard'] as $name => $interface) {
+    $active = $interface['available'] ? $interface['up'] : null;
+    $detail = $active ? 'peers: ' . count($interface['peers']) : '';
+    if (!ConsoleStatus::report("  $name", $interface['enabled'], $active, $detail)) {
+        $healthy = false;
     }
 }
 
-/**
- * Format bytes into human-readable string.
- */
-function formatBytes(int $bytes): string
-{
-    $units = ['B', 'KB', 'MB', 'GB'];
-    $unit = 0;
-    while ($bytes >= 1024 && $unit < count($units) - 1) {
-        $bytes /= 1024;
-        $unit++;
+$instances = $status['openvpn']['instances'];
+echo "\nOpenVPN instances: " . count($instances) . " configured"
+    . ($openvpnAvailable ? '' : ', runtime unavailable') . "\n";
+foreach ($instances as $name => $instance) {
+    $active = $instance['available'] ? $instance['running'] : null;
+    $mode = $config['openvpn']['instances'][$name]['mode'] ?? 'server';
+    $detail = $active && $mode === 'server' ? 'clients: ' . $instance['connected_clients'] : '';
+    if (!ConsoleStatus::report("  $name ($mode service)", $instance['enabled'], $active, $detail)) {
+        $healthy = false;
     }
-    return round($bytes, 1) . ' ' . $units[$unit];
 }
+exit($healthy ? 0 : 1);

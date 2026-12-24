@@ -1,491 +1,235 @@
-#!/bin/sh
-# shellcheck shell=ash
-#
-# coyote-apply-helper - Privileged helper for configuration apply operations
-#
-# This script is intended to be called via doas by the web server user.
-# It performs specific privileged operations needed to apply system configuration.
-#
-# Usage: coyote-apply-helper <command> [args...]
-#
-# Commands:
-#   write-file <dest> <src>     Copy src to dest (dest must be in allowlist)
-#   write-system-config <src>   Persist /tmp/running-config/system.json to /mnt/config
-#   write-symlink <dest> <target>  Create symlink at dest pointing to target
-#   set-hostname <hostname>     Set the system hostname
-#   ip <args...>                Run ip command
-#   sysctl <args...>            Run sysctl command
-#   modprobe <module>           Load kernel module
-#   dhcpcd <args...>            Start/stop DHCP client
-#   pppd <args...>              Start PPPoE client
-#   kill-pid <pid>              Kill process by PID
-#   pkill-pattern <pattern>     Kill processes matching pattern
-#   reboot                      Reboot the system
-#   poweroff                    Shutdown the system
-#   mount-rw                    Remount /mnt/config read-write
-#   mount-ro                    Remount /mnt/config read-only
-#   set-root-password-hash <file>  Apply a SHA-512 crypt hash to root in /etc/shadow
-#
+#!/usr/bin/php
+<?php
+/**
+ * Sole doas entry point for lighttpd. No shell, command-line arguments, or
+ * privileged reads/unlinks of caller-supplied source paths. Never log secrets.
+ */
+use Coyote\Config\ConfigLoader;
+use Coyote\Config\ConfigWriter;
+use Coyote\Firewall\QosManager;
+use Coyote\System\ApplyPolicy;
 
-set -e
+require dirname(__DIR__) . '/lib/autoload.php';
 
-# Allowlist of files that can be written
-ALLOWED_WRITE_FILES="
-/etc/hostname
-/etc/hosts
-/etc/resolv.conf
-/etc/timezone
-/etc/ppp/peers/pppoe-*
-/etc/dnsmasq.d/*
-/etc/conf.d/syslog
-/etc/conf.d/ntpd
-"
+if ($argc !== 1 || posix_geteuid() !== 0 || !chdir('/')) {
+    exit(1);
+}
+ini_set('display_errors', '0');
+putenv('PATH=/usr/sbin:/usr/bin:/sbin:/bin');
+openlog('coyote-apply-helper', LOG_PID, LOG_AUTH);
 
-# Allowlist of symlink destinations
-ALLOWED_SYMLINKS="
-/etc/localtime
-"
-
-# Allowlist of kernel modules that can be loaded
-ALLOWED_MODULES="
-8021q
-"
-
-# Allowlist of services that can be controlled via rc-service
-ALLOWED_SERVICES="
-dnsmasq
-syslog
-ntpd
-"
-
-# Allowlist of rc-service actions
-ALLOWED_ACTIONS="
-start
-stop
-restart
-reload
-"
-
-log_action() {
-    logger -t coyote-apply-helper "$@"
+function runCommand(array $argv, string $input = ''): int
+{
+    // Use an anonymous file to avoid a pipe deadlock on large nft diagnostics.
+    $stdin = tmpfile();
+    if (!$stdin || fwrite($stdin, $input) !== strlen($input) || !rewind($stdin)) {
+        throw new RuntimeException('Cannot prepare command input');
+    }
+    $process = proc_open($argv, [0 => $stdin, 1 => STDOUT, 2 => STDERR], $pipes);
+    fclose($stdin);
+    if (!is_resource($process)) {
+        throw new RuntimeException('Cannot start system utility');
+    }
+    return proc_close($process);
 }
 
-die() {
-    echo "ERROR: $*" >&2
-    log_action "ERROR: $*"
-    exit 1
-}
-
-# Check if a path matches any pattern in a list
-path_allowed() {
-    local path="$1"
-    local allowlist="$2"
-
-    for pattern in $allowlist; do
-        # shellcheck disable=SC2254 # Allowlist entries intentionally include shell globs.
-        case "$path" in
-            $pattern) return 0 ;;
-        esac
-    done
-    return 1
-}
-
-# Command: write-file <dest> <src>
-# Copy a file from src to dest, validating dest is in allowlist
-cmd_write_file() {
-    local dest="$1"
-    local src="$2"
-
-    [ -z "$dest" ] && die "write-file: destination path required"
-    [ -z "$src" ] && die "write-file: source path required"
-    [ ! -f "$src" ] && die "write-file: source file does not exist: $src"
-
-    # Validate destination is in allowlist
-    if ! path_allowed "$dest" "$ALLOWED_WRITE_FILES"; then
-        die "write-file: destination not allowed: $dest"
-    fi
-
-    # Ensure parent directory exists
-    mkdir -p "$(dirname "$dest")"
-
-    # Copy the file
-    cp "$src" "$dest"
-    chmod 644 "$dest"
-
-    # Remove the source temp file
-    rm -f "$src"
-
-    log_action "write-file: $dest"
-    echo "OK"
-}
-
-# Command: write-system-config <src>
-# Atomically persist the running system config with webadmin-readable ownership.
-cmd_write_system_config() {
-    local src="$1"
-    local dest="/mnt/config/system.json"
-    local tmp_file=""
-
-    [ -z "$src" ] && die "write-system-config: source path required"
-    [ "$src" = "/tmp/running-config/system.json" ] || die "write-system-config: source path not allowed"
-    [ -L "$src" ] && die "write-system-config: source path must not be a symlink"
-    [ -f "$src" ] || die "write-system-config: source file does not exist: $src"
-
-    tmp_file=$(mktemp /mnt/config/.system.json.XXXXXX) || die "write-system-config: failed to create temporary file"
-
-    if ! cp "$src" "$tmp_file"; then
-        rm -f "$tmp_file"
-        die "write-system-config: failed to copy source config"
-    fi
-
-    if ! chown lighttpd:lighttpd "$tmp_file"; then
-        rm -f "$tmp_file"
-        die "write-system-config: failed to set ownership"
-    fi
-
-    if ! chmod 644 "$tmp_file"; then
-        rm -f "$tmp_file"
-        die "write-system-config: failed to set permissions"
-    fi
-
-    if ! mv "$tmp_file" "$dest"; then
-        rm -f "$tmp_file"
-        die "write-system-config: failed to install persistent config"
-    fi
-
-    log_action "write-system-config: $dest"
-    echo "OK"
-}
-
-# Command: write-symlink <dest> <target>
-# Create a symlink at dest pointing to target
-cmd_write_symlink() {
-    local dest="$1"
-    local target="$2"
-
-    [ -z "$dest" ] && die "write-symlink: destination path required"
-    [ -z "$target" ] && die "write-symlink: target path required"
-
-    # Validate destination is in allowlist
-    if ! path_allowed "$dest" "$ALLOWED_SYMLINKS"; then
-        die "write-symlink: destination not allowed: $dest"
-    fi
-
-    # Remove existing file/symlink
-    rm -f "$dest"
-
-    # Create symlink
-    ln -s "$target" "$dest"
-
-    log_action "write-symlink: $dest -> $target"
-    echo "OK"
-}
-
-# Command: set-root-password-hash <hash-file>
-# Apply a validated SHA-512 crypt hash to the root account in /etc/shadow.
-cmd_set_root_password_hash() {
-    local hash_file="$1"
-    local tmp_file=""
-
-    [ -z "$hash_file" ] && die "set-root-password-hash: hash file required"
-
-    case "$hash_file" in
-        /tmp/coyote-apply/root-password-*.hash) ;;
-        *) die "set-root-password-hash: hash file path not allowed" ;;
-    esac
-
-    [ -f "$hash_file" ] || die "set-root-password-hash: hash file does not exist"
-
-    # shellcheck disable=SC2016 # Regex intentionally matches literal '$' separators in crypt hashes.
-    if ! head -n 1 "$hash_file" | grep -Eq '^\$6\$(rounds=[1-9][0-9]*\$)?[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{43,128}$'; then
-        rm -f "$hash_file"
-        die "set-root-password-hash: invalid SHA-512 crypt hash"
-    fi
-
-    tmp_file=$(mktemp /etc/shadow.XXXXXX) || {
-        rm -f "$hash_file"
-        die "set-root-password-hash: failed to create temporary shadow file"
+function installFile(string $path, string $content, int $mode): void
+{
+    $dir = dirname($path);
+    if (!is_dir($dir) && !mkdir($dir, 0755, true)) {
+        throw new RuntimeException('Cannot prepare system directory');
+    }
+    if (realpath($dir) !== $dir || fileowner($dir) !== 0 || (fileperms($dir) & 0022) || is_link($path)) {
+        throw new RuntimeException('Unsafe system file destination');
     }
 
-    if awk -F: '
-        NR == FNR { if (FNR == 1) hash = $0; next }
-        BEGIN { OFS = FS; found = 0 }
-        $1 == "root" { $2 = hash; found = 1 }
-        { print }
-        END { if (!found) exit 42 }
-    ' "$hash_file" /etc/shadow > "$tmp_file"; then
-        rm -f "$hash_file"
-        chown root:root "$tmp_file"
-        chmod 600 "$tmp_file"
-        mv "$tmp_file" /etc/shadow
-        log_action "set-root-password-hash: root password hash updated"
-        echo "OK"
-    else
-        rm -f "$hash_file" "$tmp_file"
-        die "set-root-password-hash: failed to update root shadow entry"
-    fi
+    $tmp = tempnam($dir, '.coyote-');
+    if (!$tmp || dirname($tmp) !== $dir) {
+        throw new RuntimeException('Cannot create system file');
+    }
+    try {
+        if (file_put_contents($tmp, $content) !== strlen($content)
+            || !chmod($tmp, $mode) || !rename($tmp, $path)) {
+            throw new RuntimeException('Cannot install system file');
+        }
+    } finally {
+        if (file_exists($tmp)) {
+            unlink($tmp);
+        }
+    }
 }
 
-# Command: set-hostname <hostname>
-cmd_set_hostname() {
-    local hostname="$1"
-
-    [ -z "$hostname" ] && die "set-hostname: hostname required"
-
-    # Validate hostname (alphanumeric, hyphens, max 63 chars)
-    if ! echo "$hostname" | grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$'; then
-        die "set-hostname: invalid hostname format: $hostname"
-    fi
-
-    hostname "$hostname"
-
-    log_action "set-hostname: $hostname"
-    echo "OK"
+function prepareStorage(string $dir): void
+{
+    // Only a direct child of root-owned /mnt/config. Subdirectories and
+    // index files inside it are created by lighttpd, never followed as root.
+    if (is_link($dir) || (!is_dir($dir) && !mkdir($dir, 0700))
+        || !chgrp($dir, 'lighttpd') || !chown($dir, 'lighttpd') || !chmod($dir, 0700)) {
+        throw new RuntimeException('Cannot prepare private storage');
+    }
 }
 
-# Command: ip <args...>
-cmd_ip() {
-    [ $# -eq 0 ] && die "ip: arguments required"
-
-    log_action "ip: $*"
-    ip "$@"
+function persistConfig(string $data, bool $credentialsOnly): void
+{
+    $path = '/mnt/config/system.json';
+    $loader = new ConfigLoader();
+    $candidate = $loader->loadFromString($data);
+    $current = $loader->load($path);
+    ApplyPolicy::validateConfig($current, $candidate, $credentialsOnly);
+    // ConfigWriter installs the persistent file atomically as root:lighttpd 0640.
+    (new ConfigWriter())->write($path, $candidate);
 }
 
-# Command: sysctl <args...>
-cmd_sysctl() {
-    [ $# -eq 0 ] && die "sysctl: arguments required"
-
-    log_action "sysctl: $*"
-    sysctl "$@"
+function startPppoe(string $interface, string $username, string $password): int
+{
+    $peer = "pppoe-{$interface}";
+    $quote = static fn(string $s): string => '"' . addcslashes($s, "\\\"") . '"';
+    $config = "plugin pppoe.so nic-{$interface}\nuser " . $quote($username) . "\npassword " . $quote($password)
+        . "\npersist\ndefaultroute\nusepeerdns\nnoauth\nhide-password\n";
+    installFile("/etc/ppp/peers/{$peer}", $config, 0600);
+    return runCommand(['/usr/sbin/pppd', 'call', $peer]);
 }
 
-# Command: modprobe <module>
-cmd_modprobe() {
-    local module="$1"
-
-    [ -z "$module" ] && die "modprobe: module name required"
-
-    # Validate module is in allowlist
-    local allowed=0
-    for m in $ALLOWED_MODULES; do
-        [ "$module" = "$m" ] && allowed=1 && break
-    done
-
-    [ $allowed -eq 0 ] && die "modprobe: module not allowed: $module"
-
-    log_action "modprobe: $module"
-    modprobe "$module" 2>/dev/null || true
-    echo "OK"
+function applyQos(string $iface, int $bandwidth): int
+{
+    // Regenerate the fixed tc plan from two validated fields. The caller
+    // cannot submit a tc command or a shell fragment.
+    $commands = (new QosManager())->generateTcCommands($iface, $bandwidth);
+    array_shift($commands); // remove the optional cleanup command with shell redirection
+    runCommand(['/sbin/tc', 'qdisc', 'del', 'dev', $iface, 'root']);
+    foreach ($commands as $command) {
+        $argv = explode(' ', $command);
+        $argv[0] = '/sbin/tc';
+        $status = runCommand($argv);
+        if ($status !== 0) {
+            return $status;
+        }
+    }
+    return 0;
 }
 
-# Command: rc-service <service> <action>
-cmd_rc_service() {
-    local service="$1"
-    local action="$2"
-
-    [ -z "$service" ] && die "rc-service: service name required"
-    [ -z "$action" ] && die "rc-service: action required"
-
-    # Validate service is in allowlist
-    local service_allowed=0
-    for s in $ALLOWED_SERVICES; do
-        [ "$service" = "$s" ] && service_allowed=1 && break
-    done
-
-    [ $service_allowed -eq 0 ] && die "rc-service: service not allowed: $service"
-
-    # Validate action is in allowlist
-    local action_allowed=0
-    for a in $ALLOWED_ACTIONS; do
-        [ "$action" = "$a" ] && action_allowed=1 && break
-    done
-
-    [ $action_allowed -eq 0 ] && die "rc-service: action not allowed: $action"
-
-    log_action "rc-service: $service $action"
-    rc-service "$service" "$action"
-    echo "OK"
+function dispatch(string $operation, array $args, string $data): int
+{
+    $nft = '/usr/sbin/nft';
+    switch ($operation) {
+        case 'write-system-config':
+            persistConfig($data, $args[0] === 'users');
+            break;
+        case 'write-file':
+            if ($args[0] === '/etc/dnsmasq.d/dhcp.conf'
+                && runCommand(['/usr/sbin/dnsmasq', '--test', '--conf-file=-'], $data) !== 0) {
+                throw new RuntimeException('Invalid dnsmasq configuration');
+            }
+            installFile($args[0], $data, 0644);
+            // dhcpcd can keep the lease across a client restart. openresolv
+            // skips unchanged leases, so replay cached DNS on handoff.
+            if ($args[0] === '/etc/resolv.conf' && str_starts_with($data, "# Generated by resolvconf\n")
+                && glob('/run/resolvconf/keys/*')) {
+                return runCommand(['/usr/sbin/resolvconf', '-u']);
+            }
+            break;
+        case 'write-webadmin-pem':
+            \Coyote\Certificate\WebAdminCertificate::install($data);
+            break;
+        case 'vpn-check':
+        case 'vpn-apply':
+            \Coyote\Vpn\VpnActivation::run(json_decode($data, true, 64, JSON_THROW_ON_ERROR), $operation === 'vpn-check');
+            break;
+        case 'haproxy-check':
+        case 'haproxy-apply':
+            \Coyote\LoadBalancer\HaproxyActivation::run(json_decode($data, true, 64, JSON_THROW_ON_ERROR), $operation === 'haproxy-check');
+            break;
+        case 'write-symlink':
+            $tmp = '/etc/.localtime-' . bin2hex(random_bytes(12));
+            if (!symlink($args[1], $tmp) || !rename($tmp, '/etc/localtime')) {
+                @unlink($tmp);
+                throw new RuntimeException('Cannot update timezone');
+            }
+            break;
+        case 'init-cert-store':
+            prepareStorage('/mnt/config/certificates');
+            break;
+        case 'init-firmware-staging':
+            prepareStorage('/mnt/config/firmware-staging');
+            break;
+        case 'mount-rw':
+        case 'mount-ro':
+            $mode = $operation === 'mount-rw' ? 'rw' : 'ro';
+            return runCommand(['/sbin/mount', '-o', "remount,{$mode},nodev,nosuid,noexec", 'none', '/mnt/config']);
+        case 'poweroff':
+        case 'reboot':
+            runCommand(['/bin/sync']);
+            return runCommand(['/sbin/' . $operation]);
+        case 'set-hostname':
+            return runCommand(['/bin/hostname', $args[0]]);
+        case 'rc-service':
+            $service = $args[0] === 'lighttpd' ? 'coyote-webadmin' : $args[0];
+            if (!\Coyote\System\Services::includedInBuild($service)) {
+                throw new RuntimeException('Service unavailable in this build');
+            }
+            // These services run after net and the firewall. In particular,
+            // restarting the logger must not recursively stop its dependants.
+            if (in_array($service, ['syslog', 'dnsmasq', 'ntpd', 'haproxy', 'dropbear'], true)) {
+                return runCommand(['/sbin/rc-service', '--nodeps', $service, $args[1]]);
+            }
+            return runCommand(['/sbin/rc-service', $service, $args[1]]);
+        case 'sysctl':
+        case 'modprobe':
+        case 'dhcpcd':
+        case 'ip':
+            return runCommand(['/sbin/' . $operation, ...$args]);
+        case 'start-pppoe':
+            return startPppoe(...$args);
+        case 'stop-pppoe':
+            $peer = str_replace('.', '\\.', $args[0]);
+            $status = runCommand(['/bin/pkill', '-f', '-x', "(/usr/sbin/)?pppd call pppoe-{$peer}"]);
+            return $status === 1 ? 0 : $status; // no matching client
+        case 'qos-clear':
+            return runCommand(['/sbin/tc', 'qdisc', 'del', 'dev', $args[0], 'root']);
+        case 'qos-apply':
+            return applyQos($args[0], (int)$args[1]);
+        case 'nft-check':
+            return runCommand([$nft, '-c', '-f', '-'], $data);
+        case 'nft-load':
+            return runCommand([$nft, '-f', '-'], $data);
+        case 'nft-flush':
+            return runCommand([$nft, 'flush', 'ruleset']);
+        case 'nft-list':
+            return runCommand([$nft, 'list', 'ruleset']);
+        case 'nft-json':
+            return runCommand([$nft, '-j', 'list', 'ruleset']);
+        case 'nft-set':
+            return runCommand([$nft, '-j', 'list', 'set', 'inet', 'filter', $args[0]]);
+        case 'nft-add':
+        case 'nft-delete':
+            return runCommand([$nft, $operation === 'nft-add' ? 'add' : 'delete', 'element',
+                'inet', 'filter', $args[0], '{', $args[1], '}']);
+        case 'swanctl':
+            if (!\Coyote\Vpn\VpnActivation::available('ipsec')) {
+                throw new RuntimeException('IPsec unavailable in this build');
+            }
+            return runCommand(['/usr/sbin/swanctl', ...$args]);
+        case 'wg-show':
+            if (!\Coyote\Vpn\VpnActivation::available('wireguard')) {
+                throw new RuntimeException('WireGuard unavailable in this build');
+            }
+            return runCommand(['/usr/bin/wg', 'show', $args[0]]);
+        default:
+            throw new InvalidArgumentException('Unknown operation');
+    }
+    return 0;
 }
 
-# Command: dhcpcd <args...>
-cmd_dhcpcd() {
-    [ $# -eq 0 ] && die "dhcpcd: arguments required"
-
-    log_action "dhcpcd: $*"
-    dhcpcd "$@"
+try {
+    $request = stream_get_contents(STDIN, ApplyPolicy::MAX_REQUEST + 1);
+    [$operation, $args, $data] = ApplyPolicy::decode($request);
+    $detail = $operation === 'rc-service' ? ' ' . implode(' ', $args) : '';
+    syslog(LOG_NOTICE, $operation . $detail);
+    exit(dispatch($operation, $args, $data));
+} catch (Throwable $e) {
+    syslog(LOG_WARNING, 'Rejected or failed helper operation');
+    $message = $e instanceof InvalidArgumentException || $e instanceof RuntimeException
+        ? $e->getMessage() : 'Invalid or failed privileged operation';
+    fwrite(STDERR, "ERROR: {$message}\n");
+    exit(1);
 }
-
-# Command: pppd <args...>
-cmd_pppd() {
-    [ $# -eq 0 ] && die "pppd: arguments required"
-
-    log_action "pppd: $*"
-    pppd "$@"
-}
-
-# Command: kill-pid <pid>
-cmd_kill_pid() {
-    local pid="$1"
-
-    [ -z "$pid" ] && die "kill-pid: PID required"
-
-    # Validate PID is numeric
-    if ! echo "$pid" | grep -qE '^[0-9]+$'; then
-        die "kill-pid: invalid PID: $pid"
-    fi
-
-    log_action "kill-pid: $pid"
-    kill "$pid" 2>/dev/null || true
-    echo "OK"
-}
-
-# Command: pkill-pattern <pattern>
-cmd_pkill_pattern() {
-    local pattern="$1"
-
-    [ -z "$pattern" ] && die "pkill-pattern: pattern required"
-
-    log_action "pkill-pattern: $pattern"
-    pkill -f "$pattern" 2>/dev/null || true
-    echo "OK"
-}
-
-# Command: reboot
-cmd_reboot() {
-    log_action "reboot: system reboot requested"
-    sync
-    /sbin/reboot
-}
-
-# Command: poweroff
-cmd_poweroff() {
-    log_action "poweroff: system shutdown requested"
-    sync
-    /sbin/poweroff
-}
-
-# Command: init-cert-store
-# Create the certificate store directory tree and index under /mnt/config/certificates
-cmd_init_cert_store() {
-    local base="/mnt/config/certificates"
-
-    log_action "init-cert-store: initializing $base"
-
-    for dir in "$base" "$base/ca" "$base/server" "$base/client" "$base/private"; do
-        if [ ! -d "$dir" ]; then
-            mkdir -p "$dir"
-            chown lighttpd:lighttpd "$dir"
-            chmod 755 "$dir"
-        fi
-    done
-
-    chmod 700 "$base/private"
-
-    if [ ! -f "$base/index.json" ]; then
-        printf '{}' > "$base/index.json"
-        chown lighttpd:lighttpd "$base/index.json"
-        chmod 644 "$base/index.json"
-    fi
-
-    echo "OK"
-}
-
-cmd_init_firmware_staging() {
-    local base="/mnt/config/firmware-staging"
-
-    log_action "init-firmware-staging: initializing $base"
-
-    if [ ! -d "$base" ]; then
-        mkdir -p "$base"
-    fi
-
-    chown lighttpd:lighttpd "$base"
-    chmod 755 "$base"
-
-    echo "OK"
-}
-
-# Command: mount-rw (remount /mnt/config read-write)
-cmd_mount_rw() {
-    log_action "mount-rw: remounting /mnt/config read-write"
-    mount -o remount,rw /mnt/config
-    echo "OK"
-}
-
-# Command: mount-ro (remount /mnt/config read-only)
-cmd_mount_ro() {
-    log_action "mount-ro: remounting /mnt/config read-only"
-    mount -o remount,ro /mnt/config
-    echo "OK"
-}
-
-# Main entry point
-main() {
-    local cmd="$1"
-    shift || die "No command specified"
-
-    case "$cmd" in
-        write-file)
-            cmd_write_file "$@"
-            ;;
-        write-system-config)
-            cmd_write_system_config "$@"
-            ;;
-        write-symlink)
-            cmd_write_symlink "$@"
-            ;;
-        set-root-password-hash)
-            cmd_set_root_password_hash "$@"
-            ;;
-        set-hostname)
-            cmd_set_hostname "$@"
-            ;;
-        ip)
-            cmd_ip "$@"
-            ;;
-        sysctl)
-            cmd_sysctl "$@"
-            ;;
-        modprobe)
-            cmd_modprobe "$@"
-            ;;
-        rc-service)
-            cmd_rc_service "$@"
-            ;;
-        dhcpcd)
-            cmd_dhcpcd "$@"
-            ;;
-        pppd)
-            cmd_pppd "$@"
-            ;;
-        kill-pid)
-            cmd_kill_pid "$@"
-            ;;
-        pkill-pattern)
-            cmd_pkill_pattern "$@"
-            ;;
-        reboot)
-            cmd_reboot
-            ;;
-        poweroff)
-            cmd_poweroff
-            ;;
-        mount-rw)
-            cmd_mount_rw
-            ;;
-        mount-ro)
-            cmd_mount_ro
-            ;;
-        init-cert-store)
-            cmd_init_cert_store
-            ;;
-        init-firmware-staging)
-            cmd_init_firmware_staging
-            ;;
-        *)
-            die "Unknown command: $cmd"
-            ;;
-    esac
-}
-
-main "$@"

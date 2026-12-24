@@ -74,15 +74,10 @@ abstract class AbstractSubsystem implements SubsystemInterface
      * Execute a shell command.
      *
      * @param string $command Command to execute
-     * @param bool $privileged Whether to use doas for privilege escalation
      * @return array{success: bool, output: string, code: int}
      */
-    protected function exec(string $command, bool $privileged = false): array
+    protected function exec(string $command): array
     {
-        if ($privileged && posix_getuid() !== 0) {
-            $command = "doas {$command}";
-        }
-
         $output = [];
         $returnCode = 0;
         exec($command . ' 2>&1', $output, $returnCode);

@@ -1,19 +1,15 @@
 #!/bin/sh
-#
-# 04-recovery-prompt.sh - Brief window for recovery menu access
-#
-
-RECOVERY_TIMEOUT=3
-RECOVERY_KEY="r"
-
-log "Press '${RECOVERY_KEY}' within ${RECOVERY_TIMEOUT} seconds for recovery menu..."
-
-# Read with timeout
-read_key=""
-if read -t ${RECOVERY_TIMEOUT} -n 1 read_key 2>/dev/null; then
-    if [ "$read_key" = "$RECOVERY_KEY" ] || [ "$read_key" = "R" ]; then
-        log "Entering recovery menu..."
-        /recovery/recovery-menu.sh
+# This script is sourced by PID 1. Returning from recovery resumes normal boot.
+if grep -qw rescue /proc/cmdline; then
+    log "Entering requested recovery menu..."
+    /recovery/recovery-menu.sh || return 1
+else
+    log "Press 'r' within 3 seconds for recovery menu..."
+    read_key=""
+    if read -t 3 -n 1 read_key 2>/dev/null; then
+        case "$read_key" in
+            r|R) /recovery/recovery-menu.sh || return 1 ;;
+        esac
     fi
 fi
 

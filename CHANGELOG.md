@@ -6,6 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added `make release-gate` to verify signed builds, run required tests and exercise ISO and USB installs, enrollment, configuration recovery, upgrades and rollback in QEMU.
+- Added an [administrator guide](docs/administration.md) covering first access, when changes take effect, restoring access and troubleshooting.
+- Added regression tests for all 16 optional feature combinations, installed WebAdmin access, Rescue Mode reset and console backup restore.
+
+### Changed
+
+#### Appliance management
+- Clarified which WebAdmin actions stage a shared draft, take effect immediately or require confirmation.
+- Unified the console entry points. Static routes can be edited at the console. NAT, VPN and load balancing show status there and are edited in WebAdmin.
+- Separated temporary service actions from saved startup settings. Firmware trials now require successful startup of configured services.
+- Switched the DHCPv4 client to a stable MAC-based identity. An upstream server may assign a different lease on the first boot after upgrade.
+- Marked bridge membership unavailable and limited remote syslog to UDP. ACME issuance and renewal are disabled pending staging verification.
+
+#### Custom Kernel
+- Updated the custom kernel to Linux 7.4 and regenerated the x86_64 configuration. Firmware and update builds now check the full kernel release for module directories, including the trailing `.0` on initial releases.
+- Built in USB Attached SCSI and Hyper-V boot drivers, enabled kernel buffer and usercopy hardening, and added Mellanox and Emulex Ethernet drivers. Included compressed Broadcom and Realtek NIC firmware and enabled Zstandard firmware loading.
+- Moved the unused Wi-Fi stack to modules so wired appliances no longer try to load a wireless regulatory database during boot.
+- Added resolved kernel configuration checks and host-only build regression tests to catch boot and networking features silently lost during kernel upgrades.
+- Kernel builds now invalidate cached archives after configuration or build-script changes, honor the requested job count, and reject failed HTTP downloads without caching them as source archives.
+
+### Fixed
+
+- Corrected lighttpd 1.4.85's false OpenSSL end-of-life warning on 3.5 patch releases. The release gate now checks WebAdmin startup and restart logs.
+- Restored local password enrollment after factory reset on appliances with retained SSH keys. Configured key-only appliances still boot unattended.
+- Hid unavailable VPN and HAProxy controls and rejected direct requests when build flags or required executables are missing.
+- Corrected the WebAdmin system status API to report the installed firmware version instead of always showing `4.0.0`.
+- Shared network configuration between boot and Apply. Corrected legacy address handling, IPv4 and IPv6 default routes, VLAN and link cleanup, and removal of the last route or reservation.
+- Kept static and DHCP resolvers, timezone, SSH listener and ACL, and remote logging in sync. DHCP-only operation no longer starts a DNS listener. Restored leases after mounting the configuration partition and restarted dnsmasq for range and reservation changes.
+- Added boot and Apply support for HAProxy, WireGuard, OpenVPN and IPsec. Corrected backend selection, VPN credentials and endpoints, and runtime status reporting.
+- Honored rescue boot choices and corrected installer navigation, CLI version reporting and console exit on disconnect.
+- Added supervised rollback for interrupted and unconfirmed network and firewall changes. WebAdmin, console and restore use one candidate. Combined TCP and UDP forwards now generate separate nftables rules.
+- Protected the installation source and undersized disks, checked worker and bootloader failures, and repaired USB boot file installation and DHCP setup.
+- Separated configuration inspection, validation, save and restore. Offline recovery uses the installed configuration partition.
+- Required signed firmware archives and complete boot sets. A failed trial restores the previous release on the next boot.
+
+### Security
+
+- Required an active WebAdmin administrator session for protected API calls and a CSRF token for changes. Restricted settings and transactions to supported fields and disabled unsupported endpoints.
+- Validated VPN and HAProxy configuration before activation, restricted HAProxy statistics to loopback and added verified WebAdmin certificate replacement with rollback.
+- Added local first-boot enrollment, independent WebAdmin and root passwords, session invalidation and sign-in throttling.
+- Restricted privileged operations to a validated helper, tightened configuration permissions and made full backup exports explicit.
+
+## [4.0.194] - 2026-05-28
+
 ### Fixed
 
 #### Configuration Apply and Firewall ACLs

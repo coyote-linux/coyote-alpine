@@ -3,6 +3,12 @@
  * Main menu for the console TUI.
  */
 
+use Coyote\Config\ConfigManager;
+use Coyote\Firewall\NftablesService;
+use Coyote\System\ConsoleStatus;
+use Coyote\WebAdmin\FeatureFlags;
+
+require_once dirname(TUI_ROOT) . '/webadmin/src/FeatureFlags.php';
 require_once TUI_ROOT . '/menus/network.php';
 require_once TUI_ROOT . '/menus/firewall.php';
 require_once TUI_ROOT . '/menus/services.php';
@@ -19,14 +25,22 @@ function mainMenu(): void
         'status' => ['label' => 'System Status'],
         'network' => ['label' => 'Network Configuration'],
         'firewall' => ['label' => 'Firewall Settings'],
-        'nat' => ['label' => 'NAT / Port Forwarding'],
-        'vpn' => ['label' => 'VPN Tunnels'],
-        'loadbalancer' => ['label' => 'Load Balancer'],
+        'nat' => ['label' => 'NAT / Port Forwarding Status (edit in WebAdmin)'],
+        'vpn' => ['label' => 'VPN Status (edit in WebAdmin)'],
+        'loadbalancer' => ['label' => 'Load Balancer Status (edit in WebAdmin)'],
         'services' => ['label' => 'Services'],
         'system' => ['label' => 'System Settings'],
         'shell' => ['label' => 'Drop to Shell'],
         'reboot' => ['label' => 'Reboot System'],
     ];
+
+    $features = new FeatureFlags();
+    if (!$features->isVpnAvailable()) {
+        unset($items['vpn']);
+    }
+    if (!$features->isLoadBalancerAvailable()) {
+        unset($items['loadbalancer']);
+    }
 
     while (true) {
         $choice = showMenu($items, 'Main Menu');
@@ -53,10 +67,10 @@ function mainMenu(): void
                 natMenu();
                 break;
             case 'vpn':
-                vpnMenu();
+                showConsoleStatus('vpn-status', '/vpn');
                 break;
             case 'loadbalancer':
-                loadbalancerMenu();
+                showConsoleStatus('lb-status', '/loadbalancer');
                 break;
             case 'services':
                 servicesMenu();
@@ -78,41 +92,47 @@ function mainMenu(): void
     }
 }
 
-/**
- * NAT menu placeholder.
- */
+/** Run the same read-only report as coyote-cli, keeping its exit local. */
+function showConsoleStatus(string $utility, string $page = ''): void
+{
+    clearScreen();
+    showHeader();
+    passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(dirname(TUI_ROOT) . '/bin/' . $utility));
+    if ($page !== '') {
+        showInfo("Edit in WebAdmin at {$page}, then apply and confirm if prompted.");
+    }
+    waitForEnter();
+}
+
 function natMenu(): void
 {
     clearScreen();
     showHeader();
-    echo "NAT / Port Forwarding\n\n";
-    showInfo("NAT configuration not yet implemented in TUI.");
-    showInfo("Please use the web admin interface.");
-    waitForEnter();
-}
+    echo "NAT / Port Forwarding Status\n\n";
+    try {
+        $running = (new ConfigManager())->loadRunning();
+        if (!$running) {
+            throw new RuntimeException('Running configuration unavailable');
+        }
+        $forwards = $running->get('firewall.port_forwards', []);
+        $masquerade = $running->get('firewall.nat.masquerade', []);
+        echo "Configured port forwards: " . count($forwards) . "\n";
+        foreach ($forwards as $forward) {
+            $state = ($forward['enabled'] ?? true) ? 'enabled' : 'disabled';
+            $proto = $forward['protocol'] ?? 'tcp';
+            $port = $forward['external_port'] ?? '?';
+            $ip = $forward['internal_ip'] ?? '?';
+            $target = $forward['internal_port'] ?? $port;
+            echo ConsoleStatus::text("  $state  $proto/$port -> $ip:$target") . "\n";
+        }
+        echo "Configured masquerade rules: " . count($masquerade) . "\n";
+    } catch (RuntimeException $e) {
+        showError($e->getMessage());
+    }
 
-/**
- * VPN menu placeholder.
- */
-function vpnMenu(): void
-{
-    clearScreen();
-    showHeader();
-    echo "VPN Tunnels\n\n";
-    showInfo("VPN configuration not yet implemented in TUI.");
-    showInfo("Please use the web admin interface.");
-    waitForEnter();
-}
-
-/**
- * Load balancer menu placeholder.
- */
-function loadbalancerMenu(): void
-{
-    clearScreen();
-    showHeader();
-    echo "Load Balancer\n\n";
-    showInfo("Load balancer configuration not yet implemented in TUI.");
-    showInfo("Please use the web admin interface.");
+    $nat = (new NftablesService())->getRulesetStatus()['nat'] ?? null;
+    echo $nat === null ? "Live NAT rules unavailable\n"
+        : "Live rules: {$nat['dnat']} DNAT, {$nat['masquerade']} masquerade, {$nat['snat']} SNAT\n";
+    showInfo("Edit in WebAdmin at /nat, then apply and confirm if prompted.");
     waitForEnter();
 }

@@ -7,7 +7,7 @@ $balance = $backend['balance'] ?? 'roundrobin';
 $healthCheck = $backend['health_check'] ?? true;
 $healthCheckPath = $backend['health_check_path'] ?? 'GET /';
 $cookie = $backend['cookie'] ?? '';
-$servers = $backend['servers'] ?? [];
+$servers = ($backend['servers'] ?? []) ?: [[]];
 $pageTitle = $isNew ? 'New Backend' : 'Edit Backend: ' . $name;
 $page = 'loadbalancer';
 
@@ -96,27 +96,16 @@ $balanceAlgorithms = [
                     </tr>
                 </thead>
                 <tbody>
-                    <?php if (empty($servers)): ?>
-                    <tr class="server-row">
-                        <td><input type="text" name="server_name[]" placeholder="srv1"></td>
-                        <td><input type="text" name="server_address[]" placeholder="192.168.1.10" required></td>
-                        <td><input type="number" name="server_port[]" value="80" min="1" max="65535"></td>
-                        <td><input type="number" name="server_weight[]" value="1" min="0" max="256"></td>
-                        <td><input type="checkbox" name="server_backup[]" value="1"></td>
-                        <td><button type="button" class="btn btn-mini btn-danger" onclick="removeServerRow(this)">&times;</button></td>
-                    </tr>
-                    <?php else: ?>
                     <?php foreach ($servers as $i => $srv): ?>
                     <tr class="server-row">
-                        <td><input type="text" name="server_name[]" value="<?= htmlspecialchars($srv['name'] ?? '') ?>" placeholder="srv<?= $i + 1 ?>"></td>
-                        <td><input type="text" name="server_address[]" value="<?= htmlspecialchars($srv['address'] ?? '') ?>" placeholder="192.168.1.10" required></td>
-                        <td><input type="number" name="server_port[]" value="<?= (int)($srv['port'] ?? 80) ?>" min="1" max="65535"></td>
-                        <td><input type="number" name="server_weight[]" value="<?= (int)($srv['weight'] ?? 1) ?>" min="0" max="256"></td>
-                        <td><input type="checkbox" name="server_backup[]" value="1" <?= !empty($srv['backup']) ? 'checked' : '' ?>></td>
+                        <td><input type="text" name="server_name[<?= (int)$i ?>]" value="<?= htmlspecialchars($srv['name'] ?? '') ?>" placeholder="srv<?= $i + 1 ?>"></td>
+                        <td><input type="text" name="server_address[<?= (int)$i ?>]" value="<?= htmlspecialchars($srv['address'] ?? '') ?>" placeholder="192.168.1.10" required></td>
+                        <td><input type="number" name="server_port[<?= (int)$i ?>]" value="<?= (int)($srv['port'] ?? 80) ?>" min="1" max="65535" required></td>
+                        <td><input type="number" name="server_weight[<?= (int)$i ?>]" value="<?= (int)($srv['weight'] ?? 1) ?>" min="0" max="256" required></td>
+                        <td><input type="checkbox" name="server_backup[<?= (int)$i ?>]" value="1" <?= !empty($srv['backup']) ? 'checked' : '' ?>></td>
                         <td><button type="button" class="btn btn-mini btn-danger" onclick="removeServerRow(this)">&times;</button></td>
                     </tr>
                     <?php endforeach; ?>
-                    <?php endif; ?>
                 </tbody>
             </table>
             <button type="button" class="btn btn-small" onclick="addServerRow()" style="margin-top: 0.5rem;">+ Add Server</button>
@@ -143,18 +132,21 @@ $balanceAlgorithms = [
 </div>
 
 <script>
+let nextServerId = <?= count($servers) ?>;
 function addServerRow() {
-    var tbody = document.querySelector('#servers-table tbody');
-    var idx = tbody.querySelectorAll('.server-row').length + 1;
-    var row = document.createElement('tr');
-    row.className = 'server-row';
-    row.innerHTML =
-        '<td><input type="text" name="server_name[]" placeholder="srv' + idx + '"></td>' +
-        '<td><input type="text" name="server_address[]" placeholder="192.168.1.10" required></td>' +
-        '<td><input type="number" name="server_port[]" value="80" min="1" max="65535"></td>' +
-        '<td><input type="number" name="server_weight[]" value="1" min="0" max="256"></td>' +
-        '<td><input type="checkbox" name="server_backup[]" value="1"></td>' +
-        '<td><button type="button" class="btn btn-mini btn-danger" onclick="removeServerRow(this)">&times;</button></td>';
+    const tbody = document.querySelector('#servers-table tbody');
+    const row = tbody.querySelector('.server-row').cloneNode(true);
+    const id = nextServerId++;
+    for (const input of row.querySelectorAll('input')) {
+        const field = input.name.split('[')[0];
+        input.name = field + '[' + id + ']';
+        if (field === 'server_backup') {
+            input.checked = false;
+        } else {
+            input.value = field === 'server_port' ? '80' : field === 'server_weight' ? '1' : '';
+            if (field === 'server_name') input.placeholder = 'srv' + (id + 1);
+        }
+    }
     tbody.appendChild(row);
 }
 

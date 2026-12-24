@@ -2,7 +2,7 @@
 
 namespace Coyote\System\Subsystem;
 
-use Coyote\Vpn\VpnManager;
+use RuntimeException;
 
 class VpnSubsystem extends AbstractSubsystem
 {
@@ -13,19 +13,12 @@ class VpnSubsystem extends AbstractSubsystem
 
     public function requiresCountdown(): bool
     {
-        return false;
+        return true;
     }
 
     public function getConfigKeys(): array
     {
-        return [
-            'vpn.ipsec.enabled',
-            'vpn.ipsec.tunnels',
-            'vpn.wireguard.enabled',
-            'vpn.wireguard.interfaces',
-            'vpn.openvpn.enabled',
-            'vpn.openvpn.instances',
-        ];
+        return ['vpn'];
     }
 
     public function hasChanges(array $working, array $running): bool
@@ -33,21 +26,25 @@ class VpnSubsystem extends AbstractSubsystem
         return $this->valuesChanged($working, $running, $this->getConfigKeys());
     }
 
+    public function preflight(array $config): void
+    {
+        $this->executeVpn('vpn-check', $config);
+    }
+
+    private function executeVpn(string $operation, array $config): void
+    {
+        $result = $this->getPrivilegedExecutor()->execute(
+            $operation, [], json_encode($config['vpn'] ?? [], JSON_THROW_ON_ERROR)
+        );
+        if (!$result['success']) {
+            throw new RuntimeException($result['output'] ?: 'VPN helper failed');
+        }
+    }
+
     public function apply(array $config): array
     {
-        $vpnConfig = $this->getNestedValue($config, 'vpn', []);
-
-        if (!is_array($vpnConfig)) {
-            $vpnConfig = [];
-        }
-
         try {
-            $manager = new VpnManager();
-
-            if (!$manager->applyConfig($vpnConfig)) {
-                return $this->failure('Failed to apply VPN configuration');
-            }
-
+            $this->executeVpn('vpn-apply', $config);
             return $this->success('VPN configuration applied');
         } catch (\Throwable $e) {
             return $this->failure('Failed to apply VPN configuration', [$e->getMessage()]);

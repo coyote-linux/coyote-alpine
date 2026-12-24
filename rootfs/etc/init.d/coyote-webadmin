@@ -5,70 +5,73 @@
 
 description="Coyote Web Administration Interface"
 name="coyote-webadmin"
+extra_started_commands="reload"
+pidfile=/run/coyote-webadmin.pid
+conf=/etc/lighttpd/lighttpd.conf
 
 depend() {
-    need coyote-config
+    need coyote-firewall coyote-watchdog
     after networking
 }
 
+generate_certificate() (
+    umask 077
+    dir=$(mktemp -d /mnt/config/ssl/.generate.XXXXXXXX) || exit 1
+    trap 'rm -rf "$dir"' EXIT
+    openssl req -new -x509 -days 3650 -nodes -newkey rsa:2048 \
+        -out "$dir/cert" -keyout "$dir/key" \
+        -subj "/CN=$(hostname)/O=Coyote Linux/C=US" 2>/dev/null &&
+        cat "$dir/cert" "$dir/key" > "$dir/server.pem" &&
+        mv "$dir/server.pem" /mnt/config/ssl/server.pem
+)
+
 start_pre() {
-    # lighttpd user/group created during build - verify it exists
+    local result=0
     if ! id -u lighttpd >/dev/null 2>&1; then
         eerror "lighttpd user does not exist"
         return 1
     fi
 
-    # Ensure log directory exists
-    checkpath --directory --owner lighttpd:lighttpd --mode 0755 /var/log/lighttpd
+    checkpath --directory --owner lighttpd:lighttpd --mode 0755 /var/log/lighttpd || return 1
+    checkpath --directory --owner lighttpd:lighttpd --mode 0755 /var/run/lighttpd || return 1
 
-    # Ensure socket directory exists
-    checkpath --directory --owner lighttpd:lighttpd --mode 0755 /var/run/lighttpd
-
-    # SSL certificates stored on config partition for persistence
-    # Create symlink from /etc/lighttpd/ssl to /mnt/config/ssl
-    mkdir -p /etc/lighttpd
+    # coyote-config prepares the private directory on the configuration volume.
+    [ -d /mnt/config/ssl ] && [ ! -L /mnt/config/ssl ] && [ ! -L /mnt/config/ssl/server.pem ] || return 1
     if [ ! -L /etc/lighttpd/ssl ]; then
-        rm -rf /etc/lighttpd/ssl
-        ln -s /mnt/config/ssl /etc/lighttpd/ssl
+        ln -sT /mnt/config/ssl /etc/lighttpd/ssl || return 1
     fi
+    [ "$(readlink /etc/lighttpd/ssl)" = /mnt/config/ssl ] || return 1
 
-    # Generate SSL certificate if it doesn't exist (stored persistently)
-    if [ ! -f /mnt/config/ssl/server.pem ]; then
+    if [ ! -e /mnt/config/ssl/server.pem ]; then
         einfo "Generating self-signed SSL certificate..."
-
-        # Remount config partition read-write
-        mount -o remount,rw /mnt/config
-
-        # Ensure SSL directory exists
-        mkdir -p /mnt/config/ssl
-        chmod 700 /mnt/config/ssl
-
-        # Generate certificate
-        openssl req -new -x509 -days 3650 -nodes \
-            -out /mnt/config/ssl/server.pem \
-            -keyout /mnt/config/ssl/server.pem \
-            -subj "/CN=$(hostname)/O=Coyote Linux/C=US" 2>/dev/null
-        chmod 600 /mnt/config/ssl/server.pem
-
-        # Remount config partition read-only
-        mount -o remount,ro /mnt/config
+        /sbin/mount -o remount,rw,nodev,nosuid,noexec none /mnt/config || return 1
+        generate_certificate || result=1
+        /sbin/mount -o remount,ro,nodev,nosuid,noexec none /mnt/config || return 1
+        [ "$result" = 0 ] || return 1
     fi
+    /usr/sbin/lighttpd -tt -f "$conf"
 }
 
 start() {
     ebegin "Starting Coyote Web Admin"
-    start-stop-daemon --start --exec /usr/sbin/lighttpd -- -f /etc/lighttpd/lighttpd.conf
+    start-stop-daemon --start --background --make-pidfile --pidfile "$pidfile" --wait 250 \
+        --exec /usr/sbin/lighttpd -- -D -f "$conf"
     eend $?
 }
 
 stop() {
     ebegin "Stopping Coyote Web Admin"
-    start-stop-daemon --stop --exec /usr/sbin/lighttpd
+    start-stop-daemon --stop --pidfile "$pidfile" --exec /usr/sbin/lighttpd
     eend $?
 }
 
 reload() {
-    ebegin "Reloading Coyote Web Admin"
-    start-stop-daemon --stop --signal HUP --exec /usr/sbin/lighttpd
-    eend $?
+    # HUP only cycles logs. Drain in-flight requests (including the caller)
+    # while a new daemon loads the root-only key before dropping privileges.
+    /usr/sbin/lighttpd -tt -f "$conf" || return 1
+    if [ -s "$pidfile" ] && start-stop-daemon --stop --test --pidfile "$pidfile" --exec /usr/sbin/lighttpd; then
+        start-stop-daemon --signal INT --pidfile "$pidfile" --exec /usr/sbin/lighttpd || return 1
+    fi
+    rm -f "$pidfile" || return 1
+    start
 }

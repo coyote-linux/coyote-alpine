@@ -11,6 +11,11 @@ openrc
 # Kernel package (used when CONFIG_KERNEL_TYPE=alpine-lts)
 linux-lts
 
+# Wired NIC firmware requested by bnx2, tg3, r8169 and r8152
+linux-firmware-bnx2
+linux-firmware-tigon
+linux-firmware-rtl_nic
+
 # Shell and utilities
 bash
 nano

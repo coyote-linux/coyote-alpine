@@ -49,20 +49,25 @@ class AuthController extends BaseController
         $username = $this->post('username', '');
         $password = $this->post('password', '');
 
-        if (empty($username) || empty($password)) {
+        if (!is_string($username) || !is_string($password) || $username === '' || $password === '') {
             $this->renderLogin('Username and password are required');
             return;
         }
 
         if ($this->auth->login($username, $password)) {
-            // Check if password needs to be changed
-            if (!$this->isDevelopmentBuild() && $this->auth->needsPasswordChange()) {
-                $this->flash('warning', 'Please change the default password');
+            if ($this->auth->needsPasswordChange()) {
                 $this->redirect('/system/password');
                 return;
             }
 
             $this->redirect('/dashboard');
+            return;
+        }
+
+        if ($this->auth->getRetryAfter() > 0) {
+            http_response_code(429);
+            header('Retry-After: ' . $this->auth->getRetryAfter());
+            $this->renderLogin('Too many sign-in attempts. Try again in a minute.');
             return;
         }
 
@@ -194,10 +199,5 @@ class AuthController extends BaseController
         </body>
         </html>
         <?php
-    }
-
-    private function isDevelopmentBuild(): bool
-    {
-        return defined('COYOTE_DEV_BUILD') && COYOTE_DEV_BUILD === true;
     }
 }

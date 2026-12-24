@@ -37,10 +37,12 @@ fi
 # Create squashfs image
 # -all-root: Make all files owned by root:root (UID 0, GID 0)
 #            This is needed since we build as non-root user
+# -exit-on-error: Reject unreadable input instead of inserting empty files
 # -pf:       Pseudo-file definitions for setuid bits etc.
 # shellcheck disable=SC2086
 mksquashfs "$ROOTFS_DIR" "$OUTPUT_FILE" $SQUASHFS_OPTS \
     -all-root \
+    -exit-on-error \
     $PSEUDO_OPTS \
     -e '.git' \
     -e '.gitignore' \

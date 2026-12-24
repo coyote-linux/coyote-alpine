@@ -156,19 +156,23 @@ class Network
     public function getRoutes(): array
     {
         $routes = [];
-        exec('ip route show 2>&1', $output, $returnCode);
-
-        if ($returnCode !== 0) {
-            return $routes;
-        }
-
-        foreach ($output as $line) {
-            if (preg_match('/^(\S+)\s+(?:via\s+(\S+)\s+)?dev\s+(\S+)/', $line, $m)) {
-                $routes[] = [
-                    'destination' => $m[1],
-                    'gateway' => $m[2] ?? null,
-                    'interface' => $m[3],
-                ];
+        foreach ([4, 6] as $family) {
+            $output = [];
+            exec("ip -j -{$family} route show table main 2>/dev/null", $output, $returnCode);
+            if ($returnCode !== 0) {
+                continue;
+            }
+            foreach (json_decode(implode("\n", $output), true) ?? [] as $entry) {
+                // iproute2 nests devices and gateways for equal-cost paths.
+                foreach ($entry['nexthops'] ?? [$entry] as $path) {
+                    $routes[] = [
+                        'family' => "ipv{$family}",
+                        'destination' => $entry['dst'] ?? 'default',
+                        'gateway' => $path['gateway'] ?? null,
+                        'interface' => $path['dev'] ?? null,
+                        'metric' => $entry['metric'] ?? 0,
+                    ];
+                }
             }
         }
 

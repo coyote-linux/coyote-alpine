@@ -86,7 +86,18 @@ $page = 'vpn';
             </select>
         </div>
 
+        <div class="form-group">
+            <label for="certificate_name">Easy-RSA certificate name</label>
+            <input type="text" id="certificate_name" name="certificate_name" placeholder="Defaults to the instance name" value="<?= htmlspecialchars($instance['certificate_name'] ?? '') ?>">
+            <small>Create a certificate for the selected mode under Manage PKI before applying.</small>
+        </div>
+
         <div id="server_fields">
+            <div class="form-group">
+                <label for="public_host">Public host for client downloads</label>
+                <input type="text" id="public_host" name="public_host" placeholder="vpn.example.com" value="<?= htmlspecialchars($instance['public_host'] ?? '') ?>">
+            </div>
+
             <div class="form-group">
                 <label for="network">VPN Network</label>
                 <input type="text" id="network" name="network" value="<?= htmlspecialchars($network) ?>">
@@ -167,6 +178,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     var updateModeFields = function () {
         var mode = modeSelect.value;
+        document.getElementById('public_host').required = mode === 'server';
 
         if (mode === 'client') {
             serverFields.style.display = 'none';

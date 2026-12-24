@@ -44,20 +44,7 @@ class LoadBalancerManager
      */
     public function applyConfig(array $config): bool
     {
-        $this->config = $config;
-        $this->enabled = $config['enabled'] ?? false;
-
-        if (!$this->enabled) {
-            $this->logger->info('Load balancer disabled');
-            return $this->haproxy->stop();
-        }
-
         $this->logger->info('Applying load balancer configuration');
-
-        // Configure stats if enabled
-        if ($config['stats']['enabled'] ?? false) {
-            $this->stats->configure($config['stats']);
-        }
 
         // Apply HAProxy configuration
         if (!$this->haproxy->applyConfig($config)) {
@@ -65,6 +52,9 @@ class LoadBalancerManager
             return false;
         }
 
+        $this->config = $config;
+        $this->enabled = $config['enabled'] ?? false;
+        $this->stats->configure($config['stats'] ?? []);
         $this->logger->info('Load balancer configuration applied successfully');
         return true;
     }
@@ -122,8 +112,8 @@ class LoadBalancerManager
             $stats = $this->stats->getBackendStats($name);
             $servers = [];
 
-            foreach ($config['servers'] ?? [] as $server) {
-                $serverName = $server['name'] ?? $server['address'];
+            foreach ($config['servers'] ?? [] as $index => $server) {
+                $serverName = HaproxyConfig::serverName($server, $index);
                 $serverStats = $this->stats->getServerStats($name, $serverName);
                 $servers[] = [
                     'name' => $serverName,

@@ -55,7 +55,7 @@ $pkiInitialized = (bool)($pkiInitialized ?? false);
                     <?php if ($running): ?>
                     <span class="badge badge-success">Running<?= $mode === 'server' ? ' (' . $clients . ' clients)' : '' ?></span>
                     <?php else: ?>
-                    <span class="badge" style="background: #6c757d; color: #fff;">Stopped</span>
+                    <span class="badge" style="background: #6c757d; color: #fff;"><?= htmlspecialchars(ucfirst($status['state'] ?? 'disabled')) ?></span>
                     <?php endif; ?>
                 </td>
                 <td>

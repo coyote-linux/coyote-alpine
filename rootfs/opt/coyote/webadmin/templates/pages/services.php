@@ -3,7 +3,7 @@
 <div class="card">
     <h3>System Services</h3>
     <p>Manage runtime service state from this page. Startup persistence is controlled by the Coyote configuration system.</p>
-    <p class="text-muted"><em>Core services (Web Server, SSH) are always running. Use <a href="/firewall/access">Firewall Access Controls</a> to manage access.</em></p>
+    <p class="text-muted"><em>Core services (Web Server, SSH) start automatically. Use <a href="/firewall/access">Firewall Access Controls</a> to manage access.</em></p>
     <table>
         <thead>
             <tr>
@@ -37,13 +37,19 @@
                 <td class="service-actions">
                     <?php if ($isCore): ?>
                         <span class="text-muted">ACL controlled</span>
+                    <?php elseif ($name === 'strongswan'): ?>
+                        <a href="/vpn/ipsec">Manage IPsec tunnels</a>
+                    <?php elseif (!($svc['canStart'] ?? false) && !($svc['running'] ?? false)): ?>
+                        <span class="text-muted">Enable in settings</span>
                     <?php elseif ($svc['running'] ?? false): ?>
                         <form method="post" action="/services/<?= htmlspecialchars($name) ?>/stop" style="display: inline;">
                             <button type="submit" class="btn btn-small" data-confirm="Stop <?= htmlspecialchars($name) ?>?">Stop</button>
                         </form>
+                        <?php if ($svc['canStart'] ?? false): ?>
                         <form method="post" action="/services/<?= htmlspecialchars($name) ?>/restart" style="display: inline;">
                             <button type="submit" class="btn btn-small" data-confirm="Restart <?= htmlspecialchars($name) ?>?">Restart</button>
                         </form>
+                        <?php endif; ?>
                     <?php else: ?>
                         <form method="post" action="/services/<?= htmlspecialchars($name) ?>/start" style="display: inline;">
                             <button type="submit" class="btn btn-small btn-success">Start</button>

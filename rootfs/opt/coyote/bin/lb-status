@@ -1,90 +1,85 @@
 #!/usr/bin/env php
 <?php
-/**
- * Coyote Linux - Load Balancer Status
- */
 
-require_once '/opt/coyote/lib/autoload.php';
+require_once dirname(__DIR__) . '/lib/autoload.php';
 
-use Coyote\LoadBalancer\LoadBalancerManager;
+use Coyote\LoadBalancer\HaproxyActivation;
+use Coyote\LoadBalancer\HaproxyConfig;
+use Coyote\LoadBalancer\StatsService;
+use Coyote\System\ConsoleStatus;
 
-$manager = new LoadBalancerManager();
-
-echo "Coyote Load Balancer Status\n";
-echo "============================\n\n";
-
-$status = $manager->getStatus();
-
-echo "Enabled: " . ($status['enabled'] ? "Yes" : "No") . "\n";
-echo "HAProxy Running: " . ($status['running'] ? "Yes" : "No") . "\n\n";
-
-if (!$status['running']) {
-    echo "Load balancer is not running.\n";
-    exit(1);
+$verbose = in_array('--verbose', $argv, true) || in_array('-v', $argv, true);
+$config = ConsoleStatus::running()->get('loadbalancer', []);
+$enabled = $config['enabled'] ?? false;
+$available = HaproxyActivation::available();
+$service = null;
+if ($available) {
+    exec('/sbin/rc-service --nodeps haproxy status 2>&1', $output, $code);
+    $service = match ($code) {
+        0 => true,
+        3, 32 => false, // stopped or crashed
+        default => null,
+    };
 }
 
-// Frontends
-echo "Frontends:\n";
-echo str_repeat('-', 60) . "\n";
-printf("%-20s %-20s %-10s %s\n", "Name", "Bind", "Status", "Sessions");
-echo str_repeat('-', 60) . "\n";
-
-foreach ($status['frontends'] as $name => $frontend) {
-    $statusColor = $frontend['status'] === 'OPEN' ? "\033[32m" : "\033[31m";
-    printf("%-20s %-20s %s%-10s\033[0m %d\n",
-        $name,
-        $frontend['bind'],
-        $statusColor,
-        $frontend['status'],
-        $frontend['sessions']
-    );
+echo "Coyote Load Balancer Status\n===========================\n\n";
+$stats = new StatsService();
+$live = $available && $stats->getAll();
+$running = $live ? true : $service;
+$healthy = ConsoleStatus::report('HAProxy', $enabled, $running);
+if ($live && $service !== true) {
+    echo "HAProxy runtime socket is responding, but OpenRC reports "
+        . ($service === false ? 'stopped' : 'status unavailable') . "\n";
+    $healthy = false;
+} elseif ($running && !$live) {
+    echo "HAProxy runtime statistics unavailable\n";
+    $healthy = false;
 }
 
-echo "\n";
-
-// Backends
-echo "Backends:\n";
-echo str_repeat('-', 70) . "\n";
-printf("%-20s %-15s %-10s %s\n", "Name", "Mode", "Balance", "Servers");
-echo str_repeat('-', 70) . "\n";
-
-foreach ($status['backends'] as $name => $backend) {
-    $serverCount = count($backend['servers']);
-    $upCount = 0;
-    foreach ($backend['servers'] as $server) {
-        if ($server['status'] === 'UP') {
-            $upCount++;
-        }
-    }
-
-    printf("%-20s %-15s %-10s %d/%d up\n",
-        $name,
-        $backend['mode'],
-        $backend['balance'],
-        $upCount,
-        $serverCount
-    );
-
-    // Show servers if verbose
-    if (in_array('--verbose', $argv) || in_array('-v', $argv)) {
-        foreach ($backend['servers'] as $server) {
-            $statusColor = $server['status'] === 'UP' ? "\033[32m" : "\033[31m";
-            printf("    - %-20s %s%-10s\033[0m weight=%d\n",
-                $server['name'],
-                $statusColor,
-                $server['status'],
-                $server['weight']
-            );
-        }
+// Always list configured objects. A missing socket must not fabricate zero
+// sessions or report that every server is down.
+$absent = $live ? 'missing' : ($running === false ? 'stopped' : 'unavailable');
+$frontends = $config['frontends'] ?? [];
+$backends = $config['backends'] ?? [];
+echo "\nConfigured frontends: " . count($frontends) . "\n";
+foreach ($frontends as $name => $frontend) {
+    $row = $live ? $stats->getFrontendStats($name) : [];
+    $state = $row['status'] ?? $absent;
+    $bind = $frontend['bind'] ?? 'unknown';
+    $sessions = $row['scur'] ?? 'unavailable';
+    echo ConsoleStatus::text("  $name  $bind  $state  sessions: $sessions") . "\n";
+    if ($enabled && $state !== 'OPEN') {
+        $healthy = false;
     }
 }
 
-// Summary stats
-echo "\n";
-$summary = $status['stats'];
-echo "Summary:\n";
-echo "  Total Frontends: {$summary['frontends']}\n";
-echo "  Total Backends: {$summary['backends']}\n";
-echo "  Servers: {$summary['servers_up']}/{$summary['servers']} up\n";
-echo "  Current Sessions: {$summary['current_sessions']}\n";
-echo "  Total Sessions: {$summary['total_sessions']}\n";
+echo "\nConfigured backends: " . count($backends) . "\n";
+foreach ($backends as $name => $backend) {
+    $row = $live ? $stats->getBackendStats($name) : [];
+    $state = $row['status'] ?? $absent;
+    $mode = $backend['mode'] ?? $config['defaults']['mode'] ?? 'http';
+    $balance = $backend['balance'] ?? 'roundrobin';
+    echo ConsoleStatus::text("  $name  $mode  $balance  $state") . "\n";
+    if ($enabled && $state !== 'UP') {
+        $healthy = false;
+    }
+    $servers = $live ? $stats->getBackendServers($name) : [];
+    foreach ($backend['servers'] ?? [] as $index => $server) {
+        $serverName = HaproxyConfig::serverName($server, $index);
+        $serverState = $servers[$serverName]['status'] ?? $absent;
+        $detail = ($server['backup'] ?? false) ? ' backup' : '';
+        if ($verbose) {
+            $detail .= ' weight=' . ($server['weight'] ?? 1);
+        }
+        echo ConsoleStatus::text("    $serverName  $serverState$detail") . "\n";
+        if ($enabled && $serverState === 'missing') {
+            $healthy = false;
+        }
+    }
+}
+
+if ($live) {
+    $summary = $stats->getSummary();
+    echo "\nRuntime sessions: {$summary['current_sessions']} current, {$summary['total_sessions']} total\n";
+}
+exit($healthy ? 0 : 1);

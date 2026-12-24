@@ -32,7 +32,7 @@ $page = 'vpn';
             <label for="public_key">Public Key</label>
             <div class="button-group">
                 <input type="text" id="public_key" name="public_key" required value="<?= htmlspecialchars($publicKey) ?>">
-                <button type="button" class="btn btn-small" id="generate_keys">Generate</button>
+                <button type="submit" name="generate" value="keys" formnovalidate class="btn btn-small">Generate</button>
             </div>
         </div>
 
@@ -40,7 +40,7 @@ $page = 'vpn';
             <label for="preshared_key">Preshared Key</label>
             <div class="button-group">
                 <input type="text" id="preshared_key" name="preshared_key" value="<?= htmlspecialchars($presharedKey) ?>">
-                <button type="button" class="btn btn-small" id="generate_psk">Generate</button>
+                <button type="submit" name="generate" value="psk" formnovalidate class="btn btn-small">Generate</button>
             </div>
         </div>
 
@@ -72,43 +72,7 @@ $page = 'vpn';
 </div>
 
 <script>
-document.addEventListener('DOMContentLoaded', function () {
-    var form = document.getElementById('wireguard_peer_form');
-    var generateKeysButton = document.getElementById('generate_keys');
-    var generatePskButton = document.getElementById('generate_psk');
-    var nameInput = document.getElementById('name');
-    var publicKeyInput = document.getElementById('public_key');
-    var privateKeyInput = document.getElementById('private_key');
-    var presharedKeyInput = document.getElementById('preshared_key');
-    var allowedIpsInput = document.getElementById('allowed_ips');
-    var endpointInput = document.getElementById('endpoint');
-    var keepaliveInput = document.getElementById('persistent_keepalive');
-
-    var toGenerateUrl = function (flag) {
-        var params = new URLSearchParams();
-        params.set('peer_name', nameInput.value || '');
-        params.set('public_key', publicKeyInput.value || '');
-        params.set('private_key', privateKeyInput.value || '');
-        params.set('preshared_key', presharedKeyInput.value || '');
-        params.set('allowed_ips', allowedIpsInput.value || '');
-        params.set('endpoint', endpointInput.value || '');
-        params.set('persistent_keepalive', keepaliveInput.value || '25');
-        params.set(flag, '1');
-        return '/vpn/wireguard/<?= urlencode($interfaceName) ?>/peer/new?' + params.toString();
-    };
-
-    generateKeysButton.addEventListener('click', function () {
-        window.location.href = toGenerateUrl('generate_keys');
-    });
-
-    generatePskButton.addEventListener('click', function () {
-        window.location.href = toGenerateUrl('generate_psk');
-    });
-
-    form.addEventListener('submit', function () {
-        if (privateKeyInput.value === '' && publicKeyInput.value !== '') {
-            privateKeyInput.value = '';
-        }
-    });
+document.getElementById('public_key').addEventListener('input', function () {
+    document.getElementById('private_key').value = '';
 });
 </script>

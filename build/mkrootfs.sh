@@ -32,7 +32,12 @@ PACKAGES_FILE="${SCRIPT_DIR}/apk-packages.txt"
 CUSTOM_KERNEL_ROOT="${SCRIPT_DIR}/../kernel"
 
 CONFIG_KERNEL_TYPE="${CONFIG_KERNEL_TYPE:-custom}"
-KERNEL_VERSION="${KERNEL_VERSION:-7.0.3}"
+
+# Kernel version: single source of truth, shared with the Makefile and the
+# other kernel-aware build scripts. Override with KERNEL_VERSION in the env.
+source "${SCRIPT_DIR}/kernel-version.conf"
+KERNEL_VERSION="${KERNEL_VERSION:-$DEFAULT_KERNEL_VERSION}"
+
 CONFIG_DOTNET="${CONFIG_DOTNET:-1}"
 CONFIG_LOADBALANCER="${CONFIG_LOADBALANCER:-1}"
 CONFIG_IPSEC="${CONFIG_IPSEC:-1}"
@@ -280,6 +285,11 @@ install_packages() {
         --no-scripts \
         add $packages
 
+    # Alpine installs this helper execute-only. The rootless packager must read it.
+    if [ -f "${ROOTFS_DIR}/bin/bbsuid" ]; then
+        chmod u+r "${ROOTFS_DIR}/bin/bbsuid"
+    fi
+
     echo "Packages installed"
 }
 
@@ -364,6 +374,16 @@ install_custom_kernel_modules() {
     tar -xzf "$archive" -C "${ROOTFS_DIR}"
 }
 
+# APK maintainer scripts do not run when assembling this filesystem. Provide
+# the locked accounts required for each packaged daemon to drop privileges.
+add_service_account() {
+    local name=$1 uid=$2 gid=$3 home=$4
+    local etc="$ROOTFS_DIR/etc"
+    grep -q "^$name:" "$etc/group" || echo "$name:x:$gid:" >> "$etc/group"
+    grep -q "^$name:" "$etc/passwd" || echo "$name:x:$uid:$gid:$name:$home:/sbin/nologin" >> "$etc/passwd"
+    grep -q "^$name:" "$etc/shadow" || echo "$name:!::0:::::" >> "$etc/shadow"
+}
+
 #
 # Apply Coyote-specific overlay
 #
@@ -406,6 +426,10 @@ apply_coyote_overlay() {
     # but having them in the image doesn't hurt)
     # Note: mknod requires root, so we skip this for now
     # The initramfs will mount devtmpfs which provides these
+
+    # Use the same release verification and rotation code during install and boot.
+    install -m 755 "$SCRIPT_DIR"/../initramfs/bin/verify-{signature,artifact} "$ROOTFS_DIR/bin/"
+    install -m 644 "$SCRIPT_DIR/../initramfs/lib/firmware.sh" "$ROOTFS_DIR/lib/firmware.sh"
 
     # Install installer scripts
     local installer_dir="${SCRIPT_DIR}/../installer"
@@ -453,25 +477,16 @@ EOF
     # Create system users and groups
     echo "Creating system users and groups..."
 
-    # Add lighttpd group and user (system account for web server)
-    if ! grep -q "^lighttpd:" "${ROOTFS_DIR}/etc/group" 2>/dev/null; then
-        echo "lighttpd:x:100:" >> "${ROOTFS_DIR}/etc/group"
+    add_service_account lighttpd 100 102 /var/www
+    add_service_account dnsmasq 101 101 /var/lib/misc
+    if [ -x "$ROOTFS_DIR/usr/sbin/haproxy" ]; then
+        add_service_account haproxy 103 103 /var/empty
     fi
-    if ! grep -q "^lighttpd:" "${ROOTFS_DIR}/etc/passwd" 2>/dev/null; then
-        echo "lighttpd:x:100:100:lighttpd:/var/www:/sbin/nologin" >> "${ROOTFS_DIR}/etc/passwd"
+    if [ -x "$ROOTFS_DIR/sbin/dhcpcd" ]; then
+        add_service_account dhcpcd 104 104 /var/lib/dhcpcd
     fi
-    if ! grep -q "^lighttpd:" "${ROOTFS_DIR}/etc/shadow" 2>/dev/null; then
-        echo "lighttpd:!::0:::::" >> "${ROOTFS_DIR}/etc/shadow"
-    fi
-
-    if ! grep -q "^dnsmasq:" "${ROOTFS_DIR}/etc/group" 2>/dev/null; then
-        echo "dnsmasq:x:101:" >> "${ROOTFS_DIR}/etc/group"
-    fi
-    if ! grep -q "^dnsmasq:" "${ROOTFS_DIR}/etc/passwd" 2>/dev/null; then
-        echo "dnsmasq:x:101:101:dnsmasq:/var/lib/misc:/sbin/nologin" >> "${ROOTFS_DIR}/etc/passwd"
-    fi
-    if ! grep -q "^dnsmasq:" "${ROOTFS_DIR}/etc/shadow" 2>/dev/null; then
-        echo "dnsmasq:!::0:::::" >> "${ROOTFS_DIR}/etc/shadow"
+    if [ -x "$ROOTFS_DIR/usr/sbin/ipsec" ]; then
+        add_service_account ipsec 105 105 /var/empty
     fi
 
     # Add admin group and user (non-privileged user for future use)
@@ -488,12 +503,13 @@ EOF
     mkdir -p "${ROOTFS_DIR}/home/admin"
     chmod 755 "${ROOTFS_DIR}/home/admin"
 
-    # Set default root password (password: coyote)
-    # Users should change this on first login
-    local root_hash='$6$coyote$UOHRCUYPULONPztxMmmSzxIbCjkf4Gjljpocw4eCjIGExMr35nyHdsovoP2PkChE.yg6QIBeQoJT4RLjmJ3A9/'
-    if [ -f "${ROOTFS_DIR}/etc/shadow" ]; then
-        sed -i "s|^root:[^:]*:|root:${root_hash}:|" "${ROOTFS_DIR}/etc/shadow"
-        echo "Set default root password (password: coyote)"
+    # Keep both Unix accounts locked in every image. Local enrollment sets
+    # root at boot. WebAdmin credentials never grant a Unix login.
+    sed -i -e 's/^root:[^:]*:/root:!:/' -e 's/^admin:[^:]*:/admin:!:/' "${ROOTFS_DIR}/etc/shadow"
+    chmod 0600 "${ROOTFS_DIR}/etc/shadow"
+    if ! grep -q '^root:!:' "${ROOTFS_DIR}/etc/shadow"; then
+        echo "Cannot lock root account in image" >&2
+        exit 1
     fi
 
     # Create /var/www for lighttpd
@@ -527,10 +543,18 @@ EOF
         ln -sf "/etc/init.d/coyote-config" "${ROOTFS_DIR}/etc/runlevels/default/"
     fi
 
+    for svc in coyote-watchdog coyote-services coyote-boot-success; do
+        ln -sf "/etc/init.d/$svc" "$ROOTFS_DIR/etc/runlevels/default/"
+    done
+
     # Make CLI tools executable
     if [ -d "${ROOTFS_DIR}/opt/coyote/bin" ]; then
         chmod +x "${ROOTFS_DIR}/opt/coyote/bin/"* 2>/dev/null || true
     fi
+
+    for tool in coyote-cli save-config firmware-update; do
+        ln -sf "/opt/coyote/bin/$tool" "$ROOTFS_DIR/usr/sbin/$tool"
+    done
 
     # Create PHP symlink (Alpine uses php83, scripts expect 'php')
     if [ -x "${ROOTFS_DIR}/usr/bin/php83" ] && [ ! -e "${ROOTFS_DIR}/usr/bin/php" ]; then
@@ -726,6 +750,12 @@ cleanup_rootfs() {
             rm -rf "${km}/drivers/thunderbolt"
             rm -rf "${km}/drivers/android"
 
+            # The archive's module index still includes pruned drivers such
+            # as cfg80211 and mac80211. Rebuild it for the shipped files.
+            if command -v depmod >/dev/null 2>&1; then
+                depmod -b "$ROOTFS_DIR" "$kver"
+            fi
+
             local after_size=$(du -sm "$mod_dir" | cut -f1)
             echo "  Modules reduced: ${before_size}MB -> ${after_size}MB"
         fi
@@ -752,6 +782,7 @@ main() {
     setup_alpine_keys
     init_rootfs
     install_packages
+    "$SCRIPT_DIR/lighttpd/build-module.sh" "$ROOTFS_DIR" "$CACHE_DIR"
     install_custom_kernel_modules
     create_busybox_symlinks
     apply_coyote_overlay

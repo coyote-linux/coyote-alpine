@@ -78,7 +78,7 @@ $page = 'vpn';
         </div>
 
         <div class="form-group">
-            <label for="dns">DNS</label>
+            <label for="dns">DNS for exported clients</label>
             <input type="text" id="dns" name="dns" value="<?= htmlspecialchars($dns) ?>">
         </div>
 
@@ -142,7 +142,11 @@ $page = 'vpn';
                 <td><?= htmlspecialchars($lastHandshake) ?></td>
                 <td><?= htmlspecialchars($transfer) ?></td>
                 <td>
+                    <?php if (!empty($peer['private_key'])): ?>
                     <a href="/vpn/wireguard/<?= urlencode($name) ?>/peer/<?= rawurlencode($peerPublicKey) ?>/config" class="btn btn-small">Config</a>
+                    <?php else: ?>
+                    <span class="text-muted">Key held by peer</span>
+                    <?php endif; ?>
                     <form method="post" action="/vpn/wireguard/<?= urlencode($name) ?>/peer/<?= rawurlencode($peerPublicKey) ?>/delete" style="display: inline;">
                         <button type="submit" class="btn btn-small btn-danger" data-confirm="Delete peer '<?= htmlspecialchars($peerName) ?>'?">Delete</button>
                     </form>

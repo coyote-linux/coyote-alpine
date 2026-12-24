@@ -6,9 +6,10 @@
  * Displays nftables firewall status and statistics.
  */
 
-require_once '/opt/coyote/lib/autoload.php';
+require_once dirname(__DIR__) . '/lib/autoload.php';
 
 use Coyote\Firewall\FirewallManager;
+use Coyote\System\ConsoleStatus;
 
 $verbose = in_array('--verbose', $argv) || in_array('-v', $argv);
 $json = in_array('--json', $argv) || in_array('-j', $argv);
@@ -16,54 +17,61 @@ $json = in_array('--json', $argv) || in_array('-j', $argv);
 $manager = new FirewallManager();
 $status = $manager->getStatus();
 
+$exitCode = match ($status['state']) {
+    'active' => 0,
+    'disabled' => 3, // OpenRC status: service stopped
+    default => 1,
+};
+$upnp = $manager->getUpnpStatus();
+if ($status['configured'] === null) {
+    $upnp['enabled'] = null;
+}
+$blocked = $status['active'] === null ? null : $manager->getBlockedHosts();
+
 if ($json) {
-    // JSON output for scripts
-    $output = [
+    echo json_encode([
         'firewall' => $status,
-        'upnp' => $manager->getUpnpStatus(),
-        'blocked_hosts' => $manager->getBlockedHosts(),
-    ];
-    echo json_encode($output, JSON_PRETTY_PRINT) . "\n";
-    exit(0);
+        'upnp' => $upnp,
+        'blocked_hosts' => $blocked,
+    ], JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+    exit($exitCode);
 }
 
-// Human-readable output
 echo "Coyote Firewall Status\n";
 echo "======================\n\n";
+echo "State: {$status['state']}\n";
+echo "Configured: " . ConsoleStatus::yesNo($status['configured']) . "\n";
+echo "Active: " . ConsoleStatus::yesNo($status['active']) . "\n";
+echo "Backend: nftables " . ($status['version'] ?: '(version unavailable)') . "\n";
+echo "Configured policy: " . ($status['configured_policy'] ?? 'unavailable') . "\n";
+if ($status['policies'] !== null) {
+    echo "Live policies: input " . ($status['policies']['input'] ?? 'missing')
+        . ", forward " . ($status['policies']['forward'] ?? 'missing') . "\n";
+    $objects = $status['object_counts'];
+    echo "Ruleset: {$objects['tables']} tables, {$objects['chains']} chains, "
+        . "{$objects['rules']} rules, {$objects['sets']} sets\n";
+}
 
-// Basic status
-echo "Backend:          " . ($status['backend'] ?? 'nftables') . "\n";
-echo "Version:          " . ($status['version'] ?? 'unknown') . "\n";
-echo "Firewall Enabled: " . ($status['enabled'] ? "Yes" : "No") . "\n";
-echo "\n";
+$connCount = $status['connections']['count'];
+$connMax = $status['connections']['max'];
+echo "Connections: " . ($connCount ?? 'unavailable') . " / " . ($connMax ?? 'unavailable');
+if ($connCount !== null && $connMax > 0) {
+    echo ' (' . round($connCount / $connMax * 100, 1) . '%)';
+}
+echo "\n\n";
 
-// Connection tracking
-$connCount = $status['connections']['count'] ?? 0;
-$connMax = $status['connections']['max'] ?? 0;
-$connPercent = $connMax > 0 ? round(($connCount / $connMax) * 100, 1) : 0;
-echo "Connection Tracking:\n";
-echo "  Active:  {$connCount}\n";
-echo "  Maximum: {$connMax}\n";
-echo "  Usage:   {$connPercent}%\n";
-echo "\n";
-
-// Packet counters
 if (!empty($status['counters'])) {
-    echo "Packet Counters:\n";
+    echo "Inline rule counters by chain:\n";
     foreach ($status['counters'] as $chain => $counts) {
-        $packets = $counts['packets'] ?? 0;
-        $bytes = formatBytes($counts['bytes'] ?? 0);
-        echo "  {$chain}: {$packets} packets, {$bytes}\n";
+        echo '  ' . ConsoleStatus::text($chain) . ": {$counts['packets']} packets, {$counts['bytes']} bytes\n";
     }
     echo "\n";
 }
 
-// Blocked hosts
-$blocked = $manager->getBlockedHosts();
 if (!empty($blocked)) {
     echo "Blocked Hosts (" . count($blocked) . "):\n";
     foreach (array_slice($blocked, 0, 10) as $host) {
-        echo "  - {$host}\n";
+        echo "  - " . (is_array($host) ? json_encode($host) : ConsoleStatus::text($host)) . "\n";
     }
     if (count($blocked) > 10) {
         echo "  ... and " . (count($blocked) - 10) . " more\n";
@@ -72,9 +80,8 @@ if (!empty($blocked)) {
 }
 
 // UPnP status
-$upnp = $manager->getUpnpStatus();
 echo "UPnP/IGD:\n";
-echo "  Enabled: " . ($upnp['enabled'] ? "Yes" : "No") . "\n";
+echo "  Configured: " . ConsoleStatus::yesNo($upnp['enabled']) . "\n";
 echo "  Running: " . ($upnp['running'] ? "Yes" : "No") . "\n";
 if ($upnp['enabled']) {
     echo "  Internal: " . ($upnp['internal_interface'] ?? 'N/A') . "\n";
@@ -89,7 +96,7 @@ if ($upnp['enabled']) {
             $ext = $lease['external_port'];
             $int = $lease['internal_ip'] . ':' . $lease['internal_port'];
             $desc = $lease['description'] ?: '(no description)';
-            echo "    {$proto}/{$ext} -> {$int} - {$desc}\n";
+            echo ConsoleStatus::text("    {$proto}/{$ext} -> {$int} - {$desc}") . "\n";
         }
     }
 }
@@ -98,7 +105,7 @@ echo "\n";
 // QoS status
 $qosManager = $manager->getQosManager();
 echo "QoS:\n";
-echo "  Enabled: " . ($qosManager->isEnabled() ? "Yes" : "No") . "\n";
+echo "  Configured: " . ConsoleStatus::yesNo($status['configured'] === null ? null : $qosManager->isEnabled()) . "\n";
 if ($qosManager->isEnabled()) {
     $classes = $qosManager->getClasses();
     echo "  Traffic Classes: " . count($classes) . "\n";
@@ -110,32 +117,11 @@ echo "\n";
 // Verbose: show full nft ruleset
 if ($verbose) {
     echo "=== nftables Ruleset ===\n\n";
-    $nft = $manager->getNftablesService();
-
-    // List tables
-    exec('nft list tables 2>/dev/null', $tables);
-    if (!empty($tables)) {
-        foreach ($tables as $table) {
-            echo "--- {$table} ---\n";
-            exec("nft list {$table} 2>/dev/null", $rules);
-            echo implode("\n", $rules) . "\n\n";
-            $rules = [];
-        }
-    } else {
-        echo "(No nftables rules loaded)\n";
-    }
+    $rules = $manager->getNftablesService()->getRulesetText();
+    echo match ($rules) {
+        null => "Ruleset unavailable\n",
+        '' => "No nftables rules loaded\n",
+        default => $rules . "\n",
+    };
 }
-
-/**
- * Format bytes to human-readable string.
- */
-function formatBytes(int $bytes): string
-{
-    $units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    $i = 0;
-    while ($bytes >= 1024 && $i < count($units) - 1) {
-        $bytes /= 1024;
-        $i++;
-    }
-    return round($bytes, 2) . ' ' . $units[$i];
-}
+exit($exitCode);

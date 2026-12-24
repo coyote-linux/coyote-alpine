@@ -2,8 +2,15 @@
 
 namespace Coyote\Certificate;
 
+use Coyote\System\PrivilegedExecutor;
+
 class AcmeService
 {
+    // Keep all entry points closed until HTTP-01 routing and deployment of a
+    // renewed certificate have passed an end-to-end staging test.
+    public const AVAILABLE = false;
+    public const UNAVAILABLE = 'ACME is disabled. Renew externally and upload the new certificate and matching key.';
+
     public const UACME_BIN = '/usr/bin/uacme';
     public const ACME_DIR = '/mnt/config/acme';
     public const CHALLENGE_DIR = '/tmp/acme-challenge';
@@ -24,6 +31,9 @@ class AcmeService
 
     public function register(string $email): bool
     {
+        if (!self::AVAILABLE) {
+            return false;
+        }
         $email = trim($email);
 
         if ($email === '' || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
@@ -62,6 +72,9 @@ class AcmeService
 
     public function requestCertificate(string $domain): array
     {
+        if (!self::AVAILABLE) {
+            return ['success' => false, 'message' => self::UNAVAILABLE, 'cert_id' => null];
+        }
         $domain = strtolower(trim($domain));
 
         if ($domain === '') {
@@ -157,6 +170,9 @@ class AcmeService
 
     public function renewAll(): array
     {
+        if (!self::AVAILABLE) {
+            return ['renewed' => [], 'skipped' => [], 'failed' => [['message' => self::UNAVAILABLE]]];
+        }
         $managedEntries = $this->listManagedCertificates();
         $domains = [];
 
@@ -225,6 +241,9 @@ class AcmeService
 
     public function revokeCertificate(string $domain): bool
     {
+        if (!self::AVAILABLE) {
+            return false;
+        }
         $domain = strtolower(trim($domain));
         if ($domain === '') {
             return false;
@@ -356,8 +375,8 @@ class AcmeService
 
     private function runUacme(string $arguments): array
     {
-        $prefix = posix_getuid() === 0 ? '' : 'doas ';
-        $command = $prefix . escapeshellarg(self::UACME_BIN) . ' ' . $arguments . ' 2>&1';
+        // Account keys and the HTTP-01 hook stay under the web worker's UID.
+        $command = escapeshellarg(self::UACME_BIN) . ' ' . $arguments . ' 2>&1';
         $output = [];
         $returnCode = 1;
         exec($command, $output, $returnCode);
@@ -371,11 +390,8 @@ class AcmeService
 
     private function remountConfig(bool $writable): bool
     {
-        $mode = $writable ? 'rw' : 'ro';
-        $command = (posix_getuid() === 0) ? 'mount' : 'doas mount';
-        exec("{$command} -o remount,{$mode} " . escapeshellarg('/mnt/config') . ' 2>&1', $output, $returnCode);
-
-        return $returnCode === 0;
+        $executor = new PrivilegedExecutor();
+        return ($writable ? $executor->mountConfigRw() : $executor->mountConfigRo())['success'];
     }
 
     private function ensureDirectories(): bool
@@ -400,7 +416,7 @@ class AcmeService
         $remountedReadOnly = false;
 
         try {
-            if (!is_dir(self::ACME_DIR) && !mkdir(self::ACME_DIR, 0700, true)) {
+            if (!(new PrivilegedExecutor())->execute('init-acme')['success']) {
                 return false;
             }
 

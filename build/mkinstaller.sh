@@ -32,16 +32,17 @@ FIRMWARE_FILE=$(ls -t "${BUILD_DIR}"/firmware-*.squashfs 2>/dev/null | head -1)
 if [ -n "$FIRMWARE_FILE" ]; then
     VERSION=$(basename "$FIRMWARE_FILE" | sed 's/firmware-\(.*\)\.squashfs/\1/')
 else
-    VERSION="4.0.0"
-    echo "Warning: No firmware found, using default version $VERSION"
+    echo "Error: No firmware found" >&2
+    exit 1
 fi
+"$(dirname "$0")/check-signing.sh" "$FIRMWARE_FILE" "$BUILD_DIR/vmlinuz" \
+    "$BUILD_DIR/initramfs.cpio.gz" "$BUILD_DIR/initramfs-installer.cpio.gz"
 echo "Building USB installer for Coyote Linux $VERSION"
 
 INSTALLER_IMG="${BUILD_DIR}/coyote-installer-${VERSION}.img"
 # Size must accommodate: kernel + initramfs + firmware + syslinux
 INSTALLER_SIZE="600M"
 PARTITION_START=1048576      # 1MiB in bytes
-PARTITION_START_SECTORS=2048 # 1MiB in 512-byte sectors
 
 echo "Creating installer image..."
 
@@ -52,10 +53,6 @@ truncate -s "$INSTALLER_SIZE" "$INSTALLER_IMG"
 parted -s "$INSTALLER_IMG" mklabel msdos
 parted -s "$INSTALLER_IMG" mkpart primary fat32 1MiB 100%
 parted -s "$INSTALLER_IMG" set 1 boot on
-
-# Get partition size (total size minus 1MiB for partition start)
-TOTAL_BYTES=$(stat -c%s "$INSTALLER_IMG")
-PARTITION_BYTES=$((TOTAL_BYTES - PARTITION_START))
 
 # Format FAT32 partition using mformat
 # mtools uses "drive letters" configured via env or mtools.conf
@@ -124,9 +121,7 @@ else
     mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "$KERNEL_HASH_TMP" ::/boot/vmlinuz.sha256
     rm -f "$KERNEL_HASH_TMP"
 
-    if [ -f "${KERNEL_SRC}.sig" ]; then
-        mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${KERNEL_SRC}.sig" ::/boot/vmlinuz.sig
-    fi
+    mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${KERNEL_SRC}.sig" ::/boot/vmlinuz.sig
 fi
 
 # Use installer-specific initramfs for booting the installer
@@ -140,9 +135,7 @@ if [ -f "$INITRAMFS_SRC" ]; then
     mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "$INITRAMFS_HASH_TMP" ::/boot/initramfs.gz.sha256
     rm -f "$INITRAMFS_HASH_TMP"
 
-    if [ -f "${INITRAMFS_SRC}.sig" ]; then
-        mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${INITRAMFS_SRC}.sig" ::/boot/initramfs.gz.sig
-    fi
+    mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${INITRAMFS_SRC}.sig" ::/boot/initramfs.gz.sig
 else
     echo "Error: Installer initramfs not found at ${INITRAMFS_SRC}"
     echo "Run 'make initramfs-installer' first"
@@ -165,9 +158,7 @@ if [ -f "$INITRAMFS_SYSTEM" ]; then
     mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "$INITRAMFS_HASH_TMP" ::/boot/initramfs-system.gz.sha256
     rm -f "$INITRAMFS_HASH_TMP"
 
-    if [ -f "${INITRAMFS_SYSTEM}.sig" ]; then
-        mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${INITRAMFS_SYSTEM}.sig" ::/boot/initramfs-system.gz.sig
-    fi
+    mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${INITRAMFS_SYSTEM}.sig" ::/boot/initramfs-system.gz.sig
 else
     echo "Error: System initramfs not found at ${INITRAMFS_SYSTEM}"
     echo "Run 'make initramfs' first"
@@ -179,22 +170,15 @@ echo "Copying firmware..."
 FIRMWARE_SRC="$FIRMWARE_FILE"
 if [ -n "$FIRMWARE_SRC" ] && [ -f "$FIRMWARE_SRC" ]; then
     mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "$FIRMWARE_SRC" ::/firmware/current.squashfs
-    if [ -f "${FIRMWARE_SRC}.sha256" ]; then
-        mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${FIRMWARE_SRC}.sha256" ::/firmware/current.squashfs.sha256
-    fi
-    # Copy signature file if it exists
-    if [ -f "${FIRMWARE_SRC}.sig" ]; then
-        echo "Copying firmware signature..."
-        mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${FIRMWARE_SRC}.sig" ::/firmware/current.squashfs.sig
-    else
-        echo "Note: No firmware signature found (unsigned build)"
-    fi
+    mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${FIRMWARE_SRC}.sha256" ::/firmware/current.squashfs.sha256
+    mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${FIRMWARE_SRC}.sig" ::/firmware/current.squashfs.sig
     # Write version file for installer to read
     echo "$VERSION" > "${BUILD_DIR}/version.tmp"
     mcopy -i "${INSTALLER_IMG}@@${PARTITION_START}" "${BUILD_DIR}/version.tmp" ::/firmware/version
     rm -f "${BUILD_DIR}/version.tmp"
 else
-    echo "Warning: No firmware image found in ${BUILD_DIR}/"
+    echo "Error: Firmware disappeared during packaging" >&2
+    exit 1
 fi
 
 # Create boot marker

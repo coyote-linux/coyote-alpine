@@ -2,7 +2,7 @@
 
 namespace Coyote\Vpn;
 
-use Coyote\Util\Filesystem;
+use Coyote\System\PrivilegedExecutor;
 
 /**
  * Service for managing StrongSwan IPSec VPN.
@@ -12,12 +12,6 @@ use Coyote\Util\Filesystem;
  */
 class StrongSwanService
 {
-    /** @var string Path to StrongSwan config directory */
-    private string $configDir = '/etc/swanctl';
-
-    /** @var string Path to swanctl binary */
-    private string $swanctl = '/usr/sbin/swanctl';
-
     /** @var SwanctlConfig Configuration generator */
     private SwanctlConfig $configGenerator;
 
@@ -30,50 +24,13 @@ class StrongSwanService
     }
 
     /**
-     * Apply VPN configuration.
-     *
-     * @param array $config VPN configuration
-     * @return bool True if successful
-     */
-    public function applyConfig(array $config): bool
-    {
-        if (!($config['enabled'] ?? false) && empty($config['tunnels'])) {
-            return $this->stop();
-        }
-
-        // Ensure config directory exists
-        Filesystem::ensureDir($this->configDir);
-        Filesystem::ensureDir($this->configDir . '/conf.d');
-
-        // Generate configuration
-        $swanctlConf = $this->configGenerator->generate($config);
-
-        // Write configuration file
-        $confFile = $this->configDir . '/swanctl.conf';
-        if (!Filesystem::writeAtomic($confFile, $swanctlConf, 0600)) {
-            return false;
-        }
-
-        // Start service if not running
-        if (!$this->isRunning()) {
-            if (!$this->start()) {
-                return false;
-            }
-        }
-
-        // Reload configuration
-        return $this->reload();
-    }
-
-    /**
      * Reload StrongSwan configuration.
      *
      * @return bool True if successful
      */
     public function reload(): bool
     {
-        exec("{$this->swanctl} --load-all 2>&1", $output, $returnCode);
-        return $returnCode === 0;
+        return (new PrivilegedExecutor())->execute('swanctl', ['--load-all'])['success'];
     }
 
     /**
@@ -83,8 +40,7 @@ class StrongSwanService
      */
     public function start(): bool
     {
-        exec('rc-service strongswan start 2>&1', $output, $returnCode);
-        return $returnCode === 0;
+        return (new PrivilegedExecutor())->rcService('strongswan', 'start')['success'];
     }
 
     /**
@@ -94,8 +50,7 @@ class StrongSwanService
      */
     public function stop(): bool
     {
-        exec('rc-service strongswan stop 2>&1', $output, $returnCode);
-        return $returnCode === 0;
+        return (new PrivilegedExecutor())->rcService('strongswan', 'stop')['success'];
     }
 
     /**
@@ -105,8 +60,7 @@ class StrongSwanService
      */
     public function restart(): bool
     {
-        exec('rc-service strongswan restart 2>&1', $output, $returnCode);
-        return $returnCode === 0;
+        return (new PrivilegedExecutor())->rcService('strongswan', 'restart')['success'];
     }
 
     /**
@@ -116,8 +70,7 @@ class StrongSwanService
      */
     public function isRunning(): bool
     {
-        exec('rc-service strongswan status 2>&1', $output, $returnCode);
-        return $returnCode === 0;
+        return (new PrivilegedExecutor())->execute('swanctl', ['--list-sas'])['success'];
     }
 
     /**
@@ -127,11 +80,11 @@ class StrongSwanService
      */
     public function getStatus(): array
     {
-        $output = [];
-        exec("{$this->swanctl} --list-sas 2>&1", $output, $returnCode);
+        $result = (new PrivilegedExecutor())->execute('swanctl', ['--list-sas']);
+        $output = $result['success'] && $result['output'] !== '' ? explode("\n", $result['output']) : [];
 
         return [
-            'running' => $this->isRunning(),
+            'running' => $result['success'],
             'connections' => $this->parseSaOutput($output),
         ];
     }
@@ -144,12 +97,12 @@ class StrongSwanService
      */
     public function getTunnelStatus(string $name): array
     {
-        $output = [];
-        exec("{$this->swanctl} --list-sas --ike {$name} 2>&1", $output, $returnCode);
+        $result = (new PrivilegedExecutor())->execute('swanctl', ['--list-sas', '--ike', $name]);
+        $output = $result['success'] && $result['output'] !== '' ? explode("\n", $result['output']) : [];
 
-        if ($returnCode !== 0 || empty($output)) {
+        if (empty($output)) {
             return [
-                'state' => 'disconnected',
+                'state' => $result['success'] ? 'disconnected' : 'failed',
                 'established' => false,
             ];
         }
@@ -169,7 +122,7 @@ class StrongSwanService
         $current = null;
 
         foreach ($output as $line) {
-            if (preg_match('/^(\S+):\s+#\d+/', $line, $matches)) {
+            if (preg_match('/^(\S+):\s+#\d+,\s+ESTABLISHED\b/', $line, $matches)) {
                 if ($current !== null) {
                     $connections[] = $current;
                 }
@@ -185,10 +138,10 @@ class StrongSwanService
                 if (preg_match('/remote\s+\'([^\']+)\'/', $line, $matches)) {
                     $current['remote_id'] = $matches[1];
                 }
-                if (preg_match('/(\d+)\s+bytes_i/', $line, $matches)) {
+                if (preg_match('/\bin\s+\S+.*?\b(\d+)\s+bytes\b/', $line, $matches)) {
                     $current['bytes_in'] = (int)$matches[1];
                 }
-                if (preg_match('/(\d+)\s+bytes_o/', $line, $matches)) {
+                if (preg_match('/\bout\s+\S+.*?\b(\d+)\s+bytes\b/', $line, $matches)) {
                     $current['bytes_out'] = (int)$matches[1];
                 }
             }
@@ -218,14 +171,14 @@ class StrongSwanService
         ];
 
         foreach ($output as $line) {
-            if (strpos($line, $name) !== false && strpos($line, '#') !== false) {
+            if (preg_match('/^' . preg_quote($name, '/') . ':\s+#\d+,\s+ESTABLISHED\b/', $line)) {
                 $status['state'] = 'established';
                 $status['established'] = true;
             }
-            if (preg_match('/(\d+)\s+bytes_i/', $line, $matches)) {
+            if (preg_match('/\bin\s+\S+.*?\b(\d+)\s+bytes\b/', $line, $matches)) {
                 $status['bytes_in'] = (int)$matches[1];
             }
-            if (preg_match('/(\d+)\s+bytes_o/', $line, $matches)) {
+            if (preg_match('/\bout\s+\S+.*?\b(\d+)\s+bytes\b/', $line, $matches)) {
                 $status['bytes_out'] = (int)$matches[1];
             }
         }
@@ -241,8 +194,7 @@ class StrongSwanService
      */
     public function initiateConnection(string $name): bool
     {
-        exec("{$this->swanctl} --initiate --child {$name} 2>&1", $output, $returnCode);
-        return $returnCode === 0;
+        return (new PrivilegedExecutor())->execute('swanctl', ['--initiate', '--child', $name])['success'];
     }
 
     /**
@@ -253,8 +205,7 @@ class StrongSwanService
      */
     public function terminateConnection(string $name): bool
     {
-        exec("{$this->swanctl} --terminate --child {$name} 2>&1", $output, $returnCode);
-        return $returnCode === 0;
+        return (new PrivilegedExecutor())->execute('swanctl', ['--terminate', '--child', $name])['success'];
     }
 
     /**
@@ -264,8 +215,8 @@ class StrongSwanService
      */
     public function listConnections(): array
     {
-        $output = [];
-        exec("{$this->swanctl} --list-conns 2>&1", $output);
+        $result = (new PrivilegedExecutor())->execute('swanctl', ['--list-conns']);
+        $output = $result['success'] && $result['output'] !== '' ? explode("\n", $result['output']) : [];
         return $output;
     }
 

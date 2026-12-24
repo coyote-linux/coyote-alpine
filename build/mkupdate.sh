@@ -30,6 +30,7 @@ if [ ! -f "$INITRAMFS_FILE" ]; then
     exit 1
 fi
 
+"$SCRIPT_DIR/check-signing.sh" "$KERNEL_FILE" "$INITRAMFS_FILE" "$FIRMWARE_FILE"
 mkdir -p "$OUTPUT_DIR"
 
 ARCHIVE_FILE="${OUTPUT_DIR}/coyote-update-${VERSION}.tar.gz"
@@ -48,33 +49,20 @@ sha256sum "${STAGE_DIR}/vmlinuz" > "${STAGE_DIR}/vmlinuz.sha256"
 sha256sum "${STAGE_DIR}/initramfs.img" > "${STAGE_DIR}/initramfs.img.sha256"
 sha256sum "${STAGE_DIR}/firmware.squashfs" > "${STAGE_DIR}/firmware.squashfs.sha256"
 
-if [ -f "${SCRIPT_DIR}/.local-config" ]; then
-    . "${SCRIPT_DIR}/.local-config"
-fi
+for artifact in vmlinuz initramfs.img firmware.squashfs; do
+    case "$artifact" in
+        vmlinuz) source_file="$KERNEL_FILE" ;;
+        initramfs.img) source_file="$INITRAMFS_FILE" ;;
+        firmware.squashfs) source_file="$FIRMWARE_FILE" ;;
+    esac
+    cp "$source_file.sig" "$STAGE_DIR/$artifact.sig"
+done
 
-if [ -n "${COYOTE_SIGNING_KEY:-}" ] && [ -f "${COYOTE_SIGNING_KEY}" ]; then
-    openssl pkeyutl -sign -inkey "$COYOTE_SIGNING_KEY" -rawin -in "${STAGE_DIR}/vmlinuz" -out "${STAGE_DIR}/vmlinuz.sig"
-    openssl pkeyutl -sign -inkey "$COYOTE_SIGNING_KEY" -rawin -in "${STAGE_DIR}/initramfs.img" -out "${STAGE_DIR}/initramfs.img.sig"
-    openssl pkeyutl -sign -inkey "$COYOTE_SIGNING_KEY" -rawin -in "${STAGE_DIR}/firmware.squashfs" -out "${STAGE_DIR}/firmware.squashfs.sig"
-fi
+tar -czf "$ARCHIVE_FILE" -C "$STAGE_DIR" \
+    vmlinuz initramfs.img firmware.squashfs \
+    vmlinuz.sha256 initramfs.img.sha256 firmware.squashfs.sha256 \
+    vmlinuz.sig initramfs.img.sig firmware.squashfs.sig
+sha256sum "$ARCHIVE_FILE" > "$ARCHIVE_FILE.sha256"
+"$SCRIPT_DIR/sign-firmware.sh" "$ARCHIVE_FILE" >/dev/null
 
-set -- vmlinuz initramfs.img firmware.squashfs vmlinuz.sha256 initramfs.img.sha256 firmware.squashfs.sha256
-if [ -f "${STAGE_DIR}/vmlinuz.sig" ]; then
-    set -- "$@" vmlinuz.sig initramfs.img.sig firmware.squashfs.sig
-fi
-
-tar -czf "$ARCHIVE_FILE" -C "$STAGE_DIR" "$@"
-
-sha256sum "$ARCHIVE_FILE" > "${ARCHIVE_FILE}.sha256"
-
-if [ -n "${COYOTE_SIGNING_KEY:-}" ] && [ -f "${COYOTE_SIGNING_KEY}" ]; then
-    "${SCRIPT_DIR}/sign-firmware.sh" "$ARCHIVE_FILE" "$COYOTE_SIGNING_KEY" >/dev/null
-else
-    echo "Note: Update archive not signed (COYOTE_SIGNING_KEY not configured)"
-fi
-
-echo "Update archive created: $ARCHIVE_FILE"
-echo "SHA256 file: ${ARCHIVE_FILE}.sha256"
-if [ -f "${ARCHIVE_FILE}.sig" ]; then
-    echo "Signature file: ${ARCHIVE_FILE}.sig"
-fi
+echo "Signed update archive created: $ARCHIVE_FILE"

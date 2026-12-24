@@ -182,7 +182,9 @@ function showServicesStatus(): void
         'dnsmasq' => 'DNS/DHCP',
         'dhcpcd' => 'DHCP Client',
         'haproxy' => 'Load Balancer',
-        'strongswan' => 'VPN Server',
+        'strongswan' => 'IPsec',
+        'ntpd' => 'NTP Client',
+        'coyote-services' => 'Configured Services',
         'coyote-init' => 'Coyote Init',
         'coyote-config' => 'Coyote Config',
     ];
@@ -191,6 +193,9 @@ function showServicesStatus(): void
     echo str_repeat('-', 50) . "\n";
 
     foreach ($relevantServices as $name => $displayName) {
+        if (!Services::includedInBuild($name)) {
+            continue;
+        }
         $isCore = $services->isCoreService($name);
         $running = $services->isRunning($name);
         $enabled = $isCore ? true : $services->isEnabled($name);

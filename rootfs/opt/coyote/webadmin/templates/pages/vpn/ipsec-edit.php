@@ -92,7 +92,8 @@ $page = 'vpn';
         </div>
 
         <div class="form-group" id="cert_group">
-            <label for="certificate_id">Certificate</label>
+            <label for="certificate_id">Server certificate</label>
+            <small>Import its matching private key and issuing CA. The peer must use the same CA. Set the remote ID to the peer identity.</small>
             <select id="certificate_id" name="certificate_id">
                 <option value="">Select a server certificate</option>
                 <?php foreach ($serverCerts as $cert): ?>

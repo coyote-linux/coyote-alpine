@@ -56,7 +56,7 @@ $sshPort = $sshPort ?? 22;
     <!-- SSH Hosts -->
     <div class="card">
         <h3>SSH Access</h3>
-        <p class="text-muted">Control which hosts can access SSH on this firewall.</p>
+        <p class="text-muted">Control which hosts can access SSH on <a href="/system">TCP port <?= (int)$sshPort ?></a>.</p>
 
         <?php if (empty($sshHosts)): ?>
         <div class="alert alert-error">

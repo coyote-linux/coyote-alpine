@@ -9,14 +9,14 @@ $interfaces = $interfaces ?? [];
 <div class="dashboard-grid">
     <!-- NAT Status -->
     <div class="card">
-        <h3>NAT Status</h3>
+        <h3>NAT Configuration</h3>
         <dl>
             <dt>Port Forwards</dt>
             <dd>
                 <?php
                 $activeForwards = count(array_filter($forwards, fn($f) => $f['enabled'] ?? true));
                 ?>
-                <strong><?= $activeForwards ?></strong> active
+                <strong><?= $activeForwards ?></strong> enabled
                 <?php if (count($forwards) > $activeForwards): ?>
                     <span class="text-muted">(<?= count($forwards) - $activeForwards ?> disabled)</span>
                 <?php endif; ?>
@@ -26,7 +26,7 @@ $interfaces = $interfaces ?? [];
                 <?php
                 $activeMasq = count(array_filter($masqueradeRules, fn($m) => $m['enabled'] ?? true));
                 ?>
-                <strong><?= $activeMasq ?></strong> active
+                <strong><?= $activeMasq ?></strong> enabled
                 <?php if (count($masqueradeRules) > $activeMasq): ?>
                     <span class="text-muted">(<?= count($masqueradeRules) - $activeMasq ?> disabled)</span>
                 <?php endif; ?>
@@ -60,6 +60,7 @@ $interfaces = $interfaces ?? [];
                     <th>Protocol</th>
                     <th>External Port</th>
                     <th>Target</th>
+                    <th>Allowed sources</th>
                     <th>Interface</th>
                     <th>Comment</th>
                     <th>Actions</th>
@@ -70,11 +71,12 @@ $interfaces = $interfaces ?? [];
                 <?php
                     $isEnabled = $forward['enabled'] ?? true;
                     $protocol = strtoupper($forward['protocol'] ?? 'TCP');
-                    $extPort = $forward['external_port'] ?? '';
-                    $intIp = $forward['internal_ip'] ?? '';
+                    $extPort = $forward['external_port'] ?? $forward['port'] ?? '';
+                    $intIp = $forward['internal_ip'] ?? $forward['destination'] ?? '';
                     $intPort = $forward['internal_port'] ?? $extPort;
-                    $iface = $forward['interface'] ?? '';
-                    $comment = $forward['comment'] ?? '';
+                    $iface = $forward['interface'] ?? $forward['in_interface'] ?? '';
+                    $sources = $forward['source'] ?? $forward['allowed_sources'] ?? '';
+                    $comment = $forward['comment'] ?? $forward['description'] ?? '';
                 ?>
                 <tr class="<?= $isEnabled ? '' : 'row-disabled' ?>">
                     <td>
@@ -87,6 +89,7 @@ $interfaces = $interfaces ?? [];
                     <td>
                         <code><?= htmlspecialchars($intIp) ?></code><?php if ($intPort != $extPort): ?>:<code><?= htmlspecialchars($intPort) ?></code><?php endif; ?>
                     </td>
+                    <td><?= htmlspecialchars($sources ? implode(', ', (array)$sources) : 'any') ?></td>
                     <td>
                         <?php if ($iface): ?>
                             <span class="badge"><?= htmlspecialchars($iface) ?></span>

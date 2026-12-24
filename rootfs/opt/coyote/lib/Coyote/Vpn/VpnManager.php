@@ -2,6 +2,8 @@
 
 namespace Coyote\Vpn;
 
+use Coyote\Config\ConfigManager;
+use Coyote\System\Subsystem\VpnSubsystem;
 use Coyote\Util\Logger;
 
 /**
@@ -26,8 +28,9 @@ class VpnManager
     /**
      * Create a new VpnManager instance.
      */
-    public function __construct()
+    public function __construct(?array $config = null)
     {
+        $this->config = $config ?? (new ConfigManager())->loadRunning()?->get('vpn', []) ?? [];
         $this->strongswan = new StrongSwanService();
         $this->wireguard = new WireGuardService();
         $this->openvpn = new OpenVpnService();
@@ -42,109 +45,90 @@ class VpnManager
      */
     public function applyConfig(array $config): bool
     {
-        $this->config = $config;
-        $success = true;
-
-        // Handle IPSec tunnels
-        if (isset($config['ipsec'])) {
-            $ipsecConfig = $config['ipsec'];
-
-            if (!($ipsecConfig['enabled'] ?? true) || empty($ipsecConfig['tunnels'])) {
-                $this->logger->info('IPSec VPN disabled or no tunnels configured');
-                if (!$this->strongswan->stop()) {
-                    $success = false;
-                }
-            } else {
-                $this->logger->info('Applying IPSec VPN configuration');
-
-                if (!$this->strongswan->applyConfig($ipsecConfig)) {
-                    $this->logger->error('Failed to apply IPSec configuration');
-                    $success = false;
-                } else {
-                    $this->logger->info('IPSec VPN configuration applied successfully');
-                }
-            }
+        $result = (new VpnSubsystem())->apply(['vpn' => $config]);
+        if ($result['success']) {
+            $this->config = $config;
         }
-
-        if (isset($config['wireguard']) && is_array($config['wireguard'])) {
-            $this->logger->info('Applying WireGuard VPN configuration');
-
-            if (!$this->wireguard->applyConfig($config['wireguard'])) {
-                $this->logger->error('Failed to apply WireGuard configuration');
-                $success = false;
-            } else {
-                $this->logger->info('WireGuard VPN configuration applied successfully');
-            }
-        }
-
-        if (isset($config['openvpn']) && is_array($config['openvpn'])) {
-            $this->logger->info('Applying OpenVPN configuration');
-
-            if (!$this->openvpn->applyConfig($config['openvpn'])) {
-                $this->logger->error('Failed to apply OpenVPN configuration');
-                $success = false;
-            } else {
-                $this->logger->info('OpenVPN configuration applied successfully');
-            }
-        }
-
-        return $success;
+        return $result['success'];
     }
 
-    /**
-     * Get VPN status.
-     *
-     * @return array Status information
-     */
     public function getStatus(): array
     {
+        $ipsec = $this->strongswan->getStatus();
+        $ipsec['enabled'] = $this->config['ipsec']['enabled'] ?? false;
+        $ipsec['available'] = VpnActivation::available('ipsec');
         return [
-            'ipsec' => $this->strongswan->getStatus(),
-            'wireguard' => $this->wireguard->getInterfaceStatus(),
+            'ipsec' => $ipsec,
+            'wireguard' => $this->getWireGuardStatus(),
             'openvpn' => $this->getOpenVpnStatus(),
             'tunnels' => $this->getTunnelStatus(),
         ];
     }
 
+    private static function state(bool $enabled, bool $available, bool $running): string
+    {
+        if (!$available) {
+            return 'unavailable';
+        }
+        return $running ? 'active' : ($enabled ? 'failed' : 'disabled');
+    }
+
+    public function getWireGuardStatus(): array
+    {
+        $wg = $this->config['wireguard'] ?? [];
+        $interfaces = $wg['interfaces'] ?? [];
+        $available = VpnActivation::available('wireguard');
+        $statuses = $this->wireguard->getInterfaceStatus($interfaces);
+        foreach ($statuses as $name => $status) {
+            $enabled = isset($interfaces[$name]) && ($wg['enabled'] ?? false) && ($interfaces[$name]['enabled'] ?? true);
+            $statuses[$name] += [
+                'enabled' => $enabled, 'available' => $available,
+                'state' => self::state($enabled, $available, $status['up']),
+            ];
+        }
+        return $statuses;
+    }
+
     public function getOpenVpnStatus(): array
     {
         $statuses = [];
-
-        foreach ($this->config['openvpn']['instances'] ?? [] as $name => $instanceConfig) {
-            if (!is_array($instanceConfig)) {
-                continue;
-            }
-
-            $statuses[(string)$name] = $this->openvpn->getStatus((string)$name);
+        $openvpn = $this->config['openvpn'] ?? [];
+        $available = VpnActivation::available('openvpn');
+        foreach ($openvpn['instances'] ?? [] as $name => $item) {
+            $enabled = ($openvpn['enabled'] ?? false) && ($item['enabled'] ?? true);
+            $status = $this->openvpn->getStatus($name);
+            $statuses[$name] = $status + [
+                'enabled' => $enabled, 'available' => $available,
+                'state' => self::state($enabled, $available, $status['running']),
+            ];
         }
-
-        return [
-            'enabled' => (bool)($this->config['openvpn']['enabled'] ?? false),
-            'instances' => $statuses,
-        ];
+        return ['enabled' => $openvpn['enabled'] ?? false, 'instances' => $statuses];
     }
 
-    /**
-     * Get status of all configured tunnels.
-     *
-     * @return array Tunnel status information
-     */
     public function getTunnelStatus(): array
     {
         $tunnels = [];
-
-        foreach ($this->config['ipsec']['tunnels'] ?? [] as $name => $config) {
+        $ipsec = $this->config['ipsec'] ?? [];
+        $available = VpnActivation::available('ipsec');
+        $loaded = implode("\n", $this->strongswan->listConnections());
+        foreach ($ipsec['tunnels'] ?? [] as $name => $config) {
             $status = $this->strongswan->getTunnelStatus($name);
+            $enabled = ($ipsec['enabled'] ?? false) && ($config['enabled'] ?? true);
+            $state = self::state($enabled, $available, $status['established']);
+            if ($state === 'failed' && ($config['start_action'] ?? 'trap') !== 'start'
+                && preg_match('/^' . preg_quote($name, '/') . ':\s+IKE/m', $loaded)) {
+                $state = 'idle';
+            }
             $tunnels[$name] = [
                 'name' => $name,
                 'remote' => $config['remote_address'] ?? 'unknown',
-                'status' => $status['state'] ?? 'unknown',
-                'connected' => $status['established'] ?? false,
+                'enabled' => $enabled, 'available' => $available,
+                'status' => $state, 'state' => $state,
+                'connected' => $status['established'],
                 'bytes_in' => $status['bytes_in'] ?? 0,
                 'bytes_out' => $status['bytes_out'] ?? 0,
-            ];
+            ] + $status;
         }
-
         return $tunnels;
     }
 
@@ -196,6 +180,7 @@ class VpnManager
             $this->config['ipsec'] = ['enabled' => true, 'tunnels' => []];
         }
 
+        $this->config['ipsec']['enabled'] = true;
         $this->config['ipsec']['tunnels'][$tunnel->getName()] = $tunnel->toArray();
 
         return $this->applyConfig($this->config);
@@ -209,10 +194,10 @@ class VpnManager
      */
     public function removeTunnel(string $name): bool
     {
-        // Terminate connection first
-        $this->disconnectTunnel($name);
-
         unset($this->config['ipsec']['tunnels'][$name]);
+        if (!$this->config['ipsec']['tunnels']) {
+            $this->config['ipsec']['enabled'] = false;
+        }
 
         return $this->applyConfig($this->config);
     }

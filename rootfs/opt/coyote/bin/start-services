@@ -1,0 +1,27 @@
+#!/usr/bin/php
+<?php
+use Coyote\Config\ConfigLoader;
+use Coyote\System\Subsystem\{DhcpSubsystem, LoadBalancerSubsystem, NtpSubsystem, SyslogSubsystem, VpnSubsystem};
+
+require_once '/opt/coyote/lib/autoload.php';
+
+// The read-only, validated boot configuration is authoritative. Do not read a
+// WebAdmin draft or a partially applied transaction from the running directory.
+$config = (new ConfigLoader())->load('/mnt/config/system.json');
+$failed = false;
+foreach ([new SyslogSubsystem(), new DhcpSubsystem(), new NtpSubsystem(),
+          new VpnSubsystem(), new LoadBalancerSubsystem()] as $subsystem) {
+    try {
+        $result = $subsystem->apply($config);
+        if (!$result['success']) {
+            throw new RuntimeException($result['message'] . ' ' . implode(', ', $result['errors'] ?? []));
+        }
+        echo '  ' . $result['message'] . "\n";
+    } catch (Throwable $error) {
+        $failed = true;
+        $message = $subsystem->getName() . ' failed at boot. ' . $error->getMessage();
+        syslog(LOG_ERR, $message);
+        fwrite(STDERR, $message . "\n");
+    }
+}
+exit($failed ? 1 : 0);

@@ -3,368 +3,140 @@
 namespace Coyote\System;
 
 /**
- * Privileged command executor for system configuration.
- *
- * This class provides a safe interface for executing privileged operations
- * via the coyote-apply-helper script and doas. It handles:
- * - Writing to protected system files (/etc/*)
- * - Running privileged network commands (ip, sysctl)
- * - Managing network daemons (udhcpc, pppd)
- *
- * All operations are logged via syslog for audit purposes.
+ * Submit one operation to the root-owned helper. No arguments, credentials or
+ * caller-controlled paths are passed to doas. The helper enforces the policy.
  */
 class PrivilegedExecutor
 {
-    /** @var string Path to the apply helper script */
     private const HELPER = '/opt/coyote/bin/coyote-apply-helper';
 
-    /** @var string Temporary directory for staging files */
-    private const TEMP_DIR = '/tmp/coyote-apply';
-
-    /**
-     * Execute a privileged command via the apply helper.
-     *
-     * @param string $command The helper command to run
-     * @param array $args Arguments for the command
-     * @return array{success: bool, output: string, code: int}
-     */
-    public function execute(string $command, array $args = []): array
+    /** @return array{success: bool, output: string, code: int} */
+    public function execute(string $command, array $args = [], string $content = ''): array
     {
-        // Build the command line
-        $cmdLine = escapeshellarg(self::HELPER) . ' ' . escapeshellarg($command);
-        if (posix_getuid() !== 0) {
-            $cmdLine = 'doas ' . $cmdLine;
+        $request = json_encode([$command, $args, $content], JSON_UNESCAPED_SLASHES);
+        if ($request === false || strlen($request) > ApplyPolicy::MAX_REQUEST) {
+            return self::failure('Invalid or oversized privileged request');
         }
 
-        foreach ($args as $arg) {
-            $cmdLine .= ' ' . escapeshellarg($arg);
+        $argv = posix_geteuid() === 0 ? [self::HELPER] : ['/usr/bin/doas', '-n', self::HELPER];
+        $process = proc_open($argv, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes);
+        if (!is_resource($process)) {
+            return self::failure('Cannot start privileged helper');
         }
 
-        // Execute
-        $output = [];
-        $returnCode = 0;
-        exec($cmdLine . ' 2>&1', $output, $returnCode);
-
-        return [
-            'success' => $returnCode === 0,
-            'output' => implode("\n", $output),
-            'code' => $returnCode,
-        ];
+        $written = @fwrite($pipes[0], $request);
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        $code = proc_close($process);
+        if ($written !== strlen($request) && $code === 0) {
+            return self::failure('Incomplete privileged request');
+        }
+        return ['success' => $code === 0, 'output' => rtrim((string)$output), 'code' => $code];
     }
 
-    /**
-     * Write content to a protected system file.
-     *
-     * The content is first written to a temp file, then the helper
-     * copies it to the destination with proper permissions.
-     *
-     * @param string $destination The target file path (must be in allowlist)
-     * @param string $content The content to write
-     * @return array{success: bool, output: string}
-     */
+    private static function failure(string $message): array
+    {
+        return ['success' => false, 'output' => $message, 'code' => 1];
+    }
+
     public function writeFile(string $destination, string $content): array
     {
-        // Ensure temp directory exists
-        if (!is_dir(self::TEMP_DIR)) {
-            mkdir(self::TEMP_DIR, 0755, true);
-        }
-
-        // Write to temp file
-        $tempFile = self::TEMP_DIR . '/file-' . uniqid() . '.tmp';
-
-        if (file_put_contents($tempFile, $content) === false) {
-            return [
-                'success' => false,
-                'output' => 'Failed to write temp file',
-            ];
-        }
-
-        // Make readable by root
-        chmod($tempFile, 0644);
-
-        // Call helper to copy to destination
-        $result = $this->execute('write-file', [$destination, $tempFile]);
-
-        // Clean up temp file on failure (helper removes it on success)
-        if (!$result['success'] && file_exists($tempFile)) {
-            unlink($tempFile);
-        }
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('write-file', [$destination], $content);
     }
 
-    /**
-     * Persist the validated running system configuration to /mnt/config/system.json.
-     *
-     * @param string $sourcePath Source config path, normally /tmp/running-config/system.json
-     * @return array{success: bool, output: string}
-     */
-    public function writeSystemConfig(string $sourcePath): array
+    public function writeSystemConfig(string $sourcePath, bool $credentialsOnly = false): array
     {
-        $result = $this->execute('write-system-config', [$sourcePath]);
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        // Read as the caller. The helper never opens a path in a web-writable directory.
+        $allowed = $sourcePath === '/tmp/running-config/system.json'
+            || ($credentialsOnly && $sourcePath === '/tmp/running-config/credentials.json');
+        if (!$allowed || is_link($sourcePath) || !is_file($sourcePath)) {
+            return self::failure('Invalid running configuration path');
+        }
+        $content = file_get_contents($sourcePath);
+        if ($content === false) {
+            return self::failure('Cannot read running configuration');
+        }
+        return $this->execute('write-system-config', [$credentialsOnly ? 'users' : 'config'], $content);
     }
 
-    /**
-     * Create a symlink at a protected location.
-     *
-     * @param string $destination The symlink path (must be in allowlist)
-     * @param string $target The target the symlink points to
-     * @return array{success: bool, output: string}
-     */
+    public function writeWebAdminSslPem(string $pemContent): array
+    {
+        return $this->execute('write-webadmin-pem', [], $pemContent);
+    }
+
     public function writeSymlink(string $destination, string $target): array
     {
-        $result = $this->execute('write-symlink', [$destination, $target]);
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('write-symlink', [$destination, $target]);
     }
 
-    /**
-     * Set the Linux root password hash in /etc/shadow.
-     *
-     * @param string $hash SHA-512 crypt password hash
-     * @return array{success: bool, output: string}
-     */
-    public function setRootPasswordHash(string $hash): array
-    {
-        if (!is_dir(self::TEMP_DIR)) {
-            mkdir(self::TEMP_DIR, 0755, true);
-        }
-
-        $tempFile = self::TEMP_DIR . '/root-password-' . uniqid('', true) . '.hash';
-        if (file_put_contents($tempFile, $hash . "\n") === false) {
-            return [
-                'success' => false,
-                'output' => 'Failed to write root password hash temp file',
-            ];
-        }
-
-        chmod($tempFile, 0600);
-
-        $result = $this->execute('set-root-password-hash', [$tempFile]);
-
-        if (file_exists($tempFile)) {
-            unlink($tempFile);
-        }
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
-    }
-
-    /**
-     * Set the system hostname.
-     *
-     * @param string $hostname The hostname to set
-     * @return array{success: bool, output: string}
-     */
     public function setHostname(string $hostname): array
     {
-        $result = $this->execute('set-hostname', [$hostname]);
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('set-hostname', [$hostname]);
     }
 
-    /**
-     * Run an ip command.
-     *
-     * @param string ...$args Arguments for the ip command
-     * @return array{success: bool, output: string, code: int}
-     */
     public function ip(string ...$args): array
     {
         return $this->execute('ip', $args);
     }
 
-    /**
-     * Run a sysctl command.
-     *
-     * @param string ...$args Arguments for the sysctl command
-     * @return array{success: bool, output: string, code: int}
-     */
     public function sysctl(string ...$args): array
     {
         return $this->execute('sysctl', $args);
     }
 
-    /**
-     * Load a kernel module.
-     *
-     * @param string $module Module name (must be in allowlist)
-     * @return array{success: bool, output: string}
-     */
     public function modprobe(string $module): array
     {
-        $result = $this->execute('modprobe', [$module]);
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('modprobe', [$module]);
     }
 
-    /**
-     * Control a service via rc-service.
-     *
-     * @param string $service Service name (must be in allowlist)
-     * @param string $action Action to perform (start, stop, restart, reload)
-     * @return array{success: bool, output: string, code: int}
-     */
     public function rcService(string $service, string $action): array
     {
         return $this->execute('rc-service', [$service, $action]);
     }
 
-    /**
-     * Start/stop dhcpcd DHCP client.
-     *
-     * @param string ...$args Arguments for dhcpcd
-     * @return array{success: bool, output: string, code: int}
-     */
     public function dhcpcd(string ...$args): array
     {
         return $this->execute('dhcpcd', $args);
     }
 
-    /**
-     * Start a PPPoE client.
-     *
-     * @param string ...$args Arguments for pppd
-     * @return array{success: bool, output: string, code: int}
-     */
-    public function pppd(string ...$args): array
+    public function startPppoe(string $interface, string $username, string $password): array
     {
-        return $this->execute('pppd', $args);
+        return $this->execute('start-pppoe', [$interface, $username, $password]);
     }
 
-    /**
-     * Kill a process by PID.
-     *
-     * @param int $pid Process ID
-     * @return array{success: bool, output: string}
-     */
-    public function killPid(int $pid): array
+    public function stopPppoe(string $interface): array
     {
-        $result = $this->execute('kill-pid', [(string)$pid]);
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('stop-pppoe', [$interface]);
     }
 
-    /**
-     * Kill processes matching a pattern.
-     *
-     * @param string $pattern Pattern to match
-     * @return array{success: bool, output: string}
-     */
-    public function pkillPattern(string $pattern): array
-    {
-        $result = $this->execute('pkill-pattern', [$pattern]);
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
-    }
-
-    /**
-     * Reboot the system.
-     *
-     * @return array{success: bool, output: string}
-     */
     public function reboot(): array
     {
-        $result = $this->execute('reboot');
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('reboot');
     }
 
-    /**
-     * Shutdown the system.
-     *
-     * @return array{success: bool, output: string}
-     */
     public function poweroff(): array
     {
-        $result = $this->execute('poweroff');
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('poweroff');
     }
 
-    /**
-     * Create the certificate store directory tree and index file.
-     *
-     * @return array{success: bool, output: string}
-     */
     public function initCertStore(): array
     {
-        $result = $this->execute('init-cert-store');
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('init-cert-store');
     }
 
     public function initFirmwareStaging(): array
     {
-        $result = $this->execute('init-firmware-staging');
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('init-firmware-staging');
     }
 
-    /**
-     * Remount /mnt/config read-write.
-     *
-     * @return array{success: bool, output: string}
-     */
     public function mountConfigRw(): array
     {
-        $result = $this->execute('mount-rw');
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('mount-rw');
     }
 
-    /**
-     * Remount /mnt/config read-only.
-     *
-     * @return array{success: bool, output: string}
-     */
     public function mountConfigRo(): array
     {
-        $result = $this->execute('mount-ro');
-
-        return [
-            'success' => $result['success'],
-            'output' => $result['output'],
-        ];
+        return $this->execute('mount-ro');
     }
 }

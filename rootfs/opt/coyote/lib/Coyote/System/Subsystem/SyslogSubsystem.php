@@ -28,39 +28,30 @@ class SyslogSubsystem extends AbstractSubsystem
 
     public function apply(array $config): array
     {
-        $errors = [];
         $priv = $this->getPrivilegedExecutor();
-
-        $syslogConfig = $this->getNestedValue($config, 'services.syslog', []);
-        $remoteEnabled = $syslogConfig['remote_enabled'] ?? false;
-        $remoteHost = $syslogConfig['remote_host'] ?? '';
-        $remotePort = $syslogConfig['remote_port'] ?? 514;
-        $remoteProtocol = $syslogConfig['remote_protocol'] ?? 'udp';
-
-        $confContent = '';
-
-        if ($remoteEnabled && !empty($remoteHost)) {
-            $protocol = strtolower($remoteProtocol) === 'tcp' ? '@' : '';
-            $confContent = "SYSLOG_OPTS=\"-L -R {$protocol}{$remoteHost}:{$remotePort}\"\n";
-        } else {
-            $confContent = "SYSLOG_OPTS=\"-L\"\n";
+        $syslog = $config['services']['syslog'] ?? [];
+        $opts = '-L';
+        if ($syslog['remote_enabled'] ?? false) {
+            $host = $syslog['remote_host'] ?? '';
+            $port = $syslog['remote_port'] ?? 514;
+            if (($syslog['remote_protocol'] ?? 'udp') !== 'udp'
+                || !\Coyote\Config\ConfigValidator::validServer($host)
+                || !is_int($port) || $port < 1 || $port > 65535) {
+                return $this->failure('Remote syslog requires a valid host and UDP port');
+            }
+            if (str_contains($host, ':')) {
+                $host = "[{$host}]";
+            }
+            $opts .= " -R {$host}:{$port}";
         }
-
-        $result = $priv->writeFile('/etc/conf.d/syslog', $confContent);
-        if (!$result['success']) {
-            $errors[] = 'Failed to write syslog config: ' . $result['output'];
+        $write = $priv->writeFile('/etc/conf.d/syslog', "SYSLOGD_OPTS=\"{$opts}\"\n");
+        if (!$write['success']) {
+            return $this->failure('Failed to write syslog configuration', [$write['output']]);
         }
-
-        $result = $priv->rcService('syslog', 'restart');
-        if (!$result['success']) {
-            $errors[] = 'Failed to restart syslog service: ' . $result['output'];
+        $restart = $priv->rcService('syslog', 'restart');
+        if (!$restart['success'] || !$priv->rcService('syslog', 'status')['success']) {
+            return $this->failure('Failed to restart syslog', [$restart['output']]);
         }
-
-        if (!empty($errors)) {
-            return $this->failure('Syslog configuration had errors', $errors);
-        }
-
-        $message = $remoteEnabled ? "Remote syslog configured: {$remoteHost}:{$remotePort}" : 'Remote syslog disabled';
-        return $this->success($message);
+        return $this->success('System logging configured');
     }
 }

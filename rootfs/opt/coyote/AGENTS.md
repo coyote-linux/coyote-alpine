@@ -21,7 +21,7 @@ opt/coyote/
 | Task | Location | Notes |
 |------|----------|-------|
 | Config lifecycle | `lib/Coyote/Config/`, `webadmin/src/Service/ConfigService.php` | persistent/running/working config |
-| Apply/rollback | `webadmin/src/Service/ApplyService.php`, `bin/coyote-apply-helper` | 60s safety flow |
+| Apply/rollback | `webadmin/src/Service/ApplyService.php`, `bin/config-watchdog`, `bin/coyote-apply-helper` | 60s safety flow |
 | Firewall | `lib/Coyote/Firewall/`, `bin/firewall-apply` | nftables and rollback |
 | VPN | `lib/Coyote/Vpn/` | StrongSwan/OpenVPN/WireGuard |
 | Load balancer | `lib/Coyote/LoadBalancer/` | HAProxy generation/control |
@@ -31,7 +31,7 @@ opt/coyote/
 
 - PHP namespaces under `lib/Coyote/` map through `lib/autoload.php`; webadmin has its own bootstrap.
 - Key config paths: `/mnt/config/system.json`, `/tmp/running-config/system.json`, `/tmp/working-config/system.json`.
-- Rollback state lives at `/tmp/coyote-apply-state.json`.
+- Rollback state lives at `/tmp/running-config/apply-state.json`.
 - Config defaults are source; generated runtime configs target `/etc/*`, `/var/lib/coyote/*`, or `/mnt/config/*`.
 - Add-on support is schema-level here; no dedicated add-on runtime package was found.
 
@@ -47,5 +47,5 @@ opt/coyote/
 ```bash
 php -l lib/Coyote/Config/ConfigManager.php
 php -l webadmin/src/App.php
-shellcheck bin/coyote-apply-helper
+php -l bin/coyote-apply-helper
 ```

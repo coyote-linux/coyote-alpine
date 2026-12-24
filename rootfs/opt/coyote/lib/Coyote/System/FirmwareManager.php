@@ -2,22 +2,28 @@
 
 namespace Coyote\System;
 
+use RuntimeException;
+
 class FirmwareManager
 {
     private const VERSION_FILE = '/etc/coyote/version';
-    private const STAGING_DIR = '/mnt/config/firmware-staging';
-    private const DOWNLOAD_PROGRESS_FILE = '/tmp/coyote-firmware-download-progress.json';
-    private const SIGNING_PUBLIC_KEY = '/etc/coyote/keys/firmware-signing.pub';
     private const UPDATE_CHECK_URL = 'https://update.coyotelinux.com/latest.json';
     private const DOWNLOAD_CHUNK_SIZE = 1048576;
-    private const MIN_SIZE = 10485760;
-    private const MAX_SIZE = 524288000;
+    public const MIN_SIZE = 10 * 1048576;
+    public const MAX_SIZE = 128 * 1048576;
+    public const MAX_CHECKSUM_SIZE = 4096;
+    public const SIGNATURE_SIZE = 64;
+    private const MAX_EXPANDED_SIZE = 160 * 1048576;
+    private const COMPONENTS = ['vmlinuz', 'initramfs.img', 'firmware.squashfs'];
+    private const TEMP_DIR = '/var/tmp';
 
-    private PrivilegedExecutor $priv;
-
-    public function __construct()
-    {
-        $this->priv = new PrivilegedExecutor();
+    public function __construct(
+        private readonly PrivilegedExecutor $priv = new PrivilegedExecutor(),
+        private readonly string $stagingDir = '/mnt/config/firmware-staging',
+        private readonly string $publicKey = '/etc/coyote/keys/firmware-signing.pub',
+        private readonly string $bootDir = '/mnt/boot',
+        private readonly string $progressFile = '/tmp/coyote-firmware-download-progress.json'
+    ) {
     }
 
     public function getCurrentVersion(): string
@@ -40,7 +46,7 @@ class FirmwareManager
             ],
         ]);
 
-        $response = @file_get_contents(self::UPDATE_CHECK_URL, false, $context);
+        $response = @file_get_contents(self::UPDATE_CHECK_URL, false, $context, 0, 65536);
 
         if ($response === false) {
             return [
@@ -51,24 +57,34 @@ class FirmwareManager
 
         $data = json_decode($response, true);
 
-        if (!is_array($data) || !isset($data['version'])) {
+        if (!is_array($data) || !is_string($data['version'] ?? null)) {
             return [
                 'success' => false,
                 'error' => 'Invalid response from update server',
             ];
         }
 
+        foreach (['url', 'checksum', 'checksum_url', 'sha256_url', 'signature_url'] as $field) {
+            if (isset($data[$field]) && !is_string($data[$field])) {
+                return ['success' => false, 'error' => 'Invalid update metadata'];
+            }
+        }
+        if (isset($data['size']) && !is_int($data['size'])) {
+            return ['success' => false, 'error' => 'Invalid update size'];
+        }
+
         $available = version_compare($data['version'], $currentVersion, '>');
+        $url = $data['url'] ?? '';
 
         return [
             'success' => true,
             'available' => $available,
             'current_version' => $currentVersion,
             'latest_version' => $data['version'],
-            'url' => $data['url'] ?? '',
+            'url' => $url,
             'checksum' => $data['checksum'] ?? '',
-            'checksum_url' => $data['checksum_url'] ?? (($data['url'] ?? '') !== '' ? ($data['url'] . '.sha256') : ''),
-            'signature_url' => $data['signature_url'] ?? (($data['url'] ?? '') !== '' ? ($data['url'] . '.sig') : ''),
+            'checksum_url' => $data['checksum_url'] ?? $data['sha256_url'] ?? ($url !== '' ? $url . '.sha256' : ''),
+            'signature_url' => $data['signature_url'] ?? ($url !== '' ? $url . '.sig' : ''),
             'size' => $data['size'] ?? 0,
         ];
     }
@@ -87,11 +103,11 @@ class FirmwareManager
             'updated_at' => null,
         ];
 
-        if (!is_file(self::DOWNLOAD_PROGRESS_FILE)) {
+        if (!is_file($this->progressFile)) {
             return $default;
         }
 
-        $raw = @file_get_contents(self::DOWNLOAD_PROGRESS_FILE);
+        $raw = @file_get_contents($this->progressFile);
         if (!is_string($raw) || $raw === '') {
             return $default;
         }
@@ -111,690 +127,599 @@ class FirmwareManager
         ?string $checksumUrl = null,
         ?string $signatureUrl = null,
         ?callable $progressCallback = null
-    ): array
-    {
-        if (empty($url)) {
-            return $this->downloadFailure('Download URL is required', $progressCallback);
-        }
-
-        $knownTotal = $expectedSize !== null && $expectedSize > 0 ? $expectedSize : 0;
-        $this->publishDownloadProgress([
-            'active' => true,
-            'success' => null,
-            'phase' => 'preparing',
-            'message' => 'Preparing firmware download',
-            'percent' => 1.0,
-            'downloaded_bytes' => 0,
-            'total_bytes' => $knownTotal,
-            'error' => null,
-            'started_at' => date('c'),
-        ], $progressCallback);
-
-        $expectedSha256 = null;
-        if ($expectedChecksum !== null && $expectedChecksum !== '') {
-            if (!str_starts_with($expectedChecksum, 'sha256:')) {
-                return $this->downloadFailure('Unsupported checksum format', $progressCallback, 0, $knownTotal);
-            }
-
-            $expectedSha256 = strtolower(substr($expectedChecksum, 7));
-            if (!preg_match('/^[a-f0-9]{64}$/', $expectedSha256)) {
-                return $this->downloadFailure('Checksum verification failed', $progressCallback, 0, $knownTotal);
-            }
-        }
-
-        if (!$this->ensureStagingDir()) {
-            return $this->downloadFailure('Failed to create staging directory', $progressCallback, 0, $knownTotal);
-        }
-
-        $filename = basename(parse_url($url, PHP_URL_PATH));
-        if (empty($filename) || !str_ends_with($filename, '.tar.gz')) {
-            $filename = 'firmware-update.tar.gz';
-        }
-
-        $stagingPath = self::STAGING_DIR . '/' . $filename;
-        $stagingChecksumPath = $stagingPath . '.sha256';
-        $stagingSignaturePath = $stagingPath . '.sig';
-        $tempArchivePath = $stagingPath . '.part';
-        $tempChecksumPath = $stagingChecksumPath . '.part';
-        $tempSignaturePath = $stagingSignaturePath . '.part';
-
-        $checksumUrl = ($checksumUrl !== null && $checksumUrl !== '') ? $checksumUrl : ($url . '.sha256');
-        $signatureUrl = ($signatureUrl !== null && $signatureUrl !== '') ? $signatureUrl : ($url . '.sig');
-
-        $this->publishDownloadProgress([
-            'active' => true,
-            'success' => null,
-            'phase' => 'preparing',
-            'message' => 'Downloading checksum and signature metadata',
-            'percent' => 3.0,
-            'downloaded_bytes' => 0,
-            'total_bytes' => $knownTotal,
-            'error' => null,
-        ], $progressCallback);
-
-        $checksumContent = $this->downloadSmallFile($checksumUrl, 30);
-        if ($checksumContent === null) {
-            return $this->downloadFailure('Failed to download firmware checksum file', $progressCallback, 0, $knownTotal);
-        }
-
-        $signatureContent = $this->downloadSmallFile($signatureUrl, 30);
-        if ($signatureContent === null || $signatureContent === '') {
-            return $this->downloadFailure('Failed to download firmware signature file', $progressCallback, 0, $knownTotal);
-        }
-
-        $checksumFromSidecar = $this->extractSha256FromSidecar($checksumContent);
-        if ($checksumFromSidecar === null) {
-            return $this->downloadFailure('Invalid firmware checksum file', $progressCallback, 0, $knownTotal);
-        }
-
-        if ($expectedSha256 !== null && !hash_equals($expectedSha256, $checksumFromSidecar)) {
-            return $this->downloadFailure('Update metadata checksum does not match server checksum file', $progressCallback, 0, $knownTotal);
-        }
-
-        if (!is_file(self::SIGNING_PUBLIC_KEY)) {
-            return $this->downloadFailure('Firmware signing public key is missing', $progressCallback, 0, $knownTotal);
-        }
-
-        $context = stream_context_create([
-            'http' => [
-                'timeout' => 300,
-                'user_agent' => 'CoyoteLinux/' . $this->getCurrentVersion(),
-            ],
-        ]);
-
+    ): array {
+        $total = $expectedSize ?? 0;
         $size = 0;
-        $checksumLine = $checksumFromSidecar . '  ' . basename($stagingPath) . PHP_EOL;
-        $downloadError = null;
-        $saved = $this->withConfigWritable(function () use (
-            $context,
-            $checksumFromSidecar,
-            $checksumLine,
-            $knownTotal,
-            $progressCallback,
-            $signatureContent,
-            $tempArchivePath,
-            $tempChecksumPath,
-            $tempSignaturePath,
-            $url,
-            &$downloadError,
-            &$size
-        ): bool {
-            @unlink($tempArchivePath);
-            @unlink($tempChecksumPath);
-            @unlink($tempSignaturePath);
-
+        $progress = function (string $phase, string $message, float $percent) use ($progressCallback, $total, &$size): void {
             $this->publishDownloadProgress([
-                'active' => true,
-                'success' => null,
-                'phase' => 'downloading',
-                'message' => 'Downloading firmware archive',
-                'percent' => 5.0,
-                'downloaded_bytes' => 0,
-                'total_bytes' => $knownTotal,
-                'error' => null,
-            ], $progressCallback);
-
-            $readHandle = @fopen($url, 'rb', false, $context);
-            if ($readHandle === false) {
-                $downloadError = 'Failed to download firmware';
-                return false;
-            }
-
-            $writeHandle = @fopen($tempArchivePath, 'wb');
-            if ($writeHandle === false) {
-                fclose($readHandle);
-                $downloadError = 'Failed to write firmware to staging directory';
-                return false;
-            }
-
-            $hashContext = hash_init('sha256');
-            $lastPublishedAt = 0.0;
-            while (!feof($readHandle)) {
-                $chunk = fread($readHandle, self::DOWNLOAD_CHUNK_SIZE);
-                if ($chunk === false) {
-                    $downloadError = 'Failed to download firmware';
-                    break;
-                }
-
-                if ($chunk === '') {
-                    continue;
-                }
-
-                $chunkSize = strlen($chunk);
-                $size += $chunkSize;
-                if ($size > self::MAX_SIZE) {
-                    $downloadError = 'Downloaded file size is invalid';
-                    break;
-                }
-
-                hash_update($hashContext, $chunk);
-
-                $written = fwrite($writeHandle, $chunk);
-                if ($written === false || $written !== $chunkSize) {
-                    $downloadError = 'Failed to write firmware to staging directory';
-                    break;
-                }
-
-                $now = microtime(true);
-                if (($now - $lastPublishedAt) >= 0.25) {
-                    $percent = 5.0;
-                    if ($knownTotal > 0) {
-                        $percent = min(85.0, round(5 + (($size / $knownTotal) * 80), 1));
-                    }
-
-                    $this->publishDownloadProgress([
-                        'active' => true,
-                        'success' => null,
-                        'phase' => 'downloading',
-                        'message' => 'Downloading firmware archive',
-                        'percent' => $percent,
-                        'downloaded_bytes' => $size,
-                        'total_bytes' => $knownTotal,
-                        'error' => null,
-                    ], $progressCallback);
-                    $lastPublishedAt = $now;
-                }
-            }
-
-            fclose($writeHandle);
-            fclose($readHandle);
-
-            if ($downloadError !== null) {
-                @unlink($tempArchivePath);
-                return false;
-            }
-
-            if ($size < self::MIN_SIZE || $size > self::MAX_SIZE) {
-                $downloadError = 'Downloaded file size is invalid';
-                @unlink($tempArchivePath);
-                return false;
-            }
-
-            $this->publishDownloadProgress([
-                'active' => true,
-                'success' => null,
-                'phase' => 'downloading',
-                'message' => 'Download complete, verifying checksum',
-                'percent' => 86.0,
+                'active' => !in_array($phase, ['completed', 'error'], true),
+                'success' => $phase === 'error' ? false : ($phase === 'completed' ? true : null),
+                'phase' => $phase,
+                'message' => $message,
+                'percent' => $percent,
                 'downloaded_bytes' => $size,
-                'total_bytes' => $knownTotal,
-                'error' => null,
+                'total_bytes' => $total,
+                'error' => $phase === 'error' ? $message : null,
             ], $progressCallback);
+        };
 
-            $actualSha256 = hash_final($hashContext);
-            if (!hash_equals($checksumFromSidecar, $actualSha256)) {
-                $downloadError = 'Checksum verification failed';
-                @unlink($tempArchivePath);
-                return false;
+        $temp = null;
+        try {
+            $progress('preparing', 'Downloading firmware checksum and signature', 1);
+            $filename = basename((string)parse_url($url, PHP_URL_PATH));
+            $this->checkFilename($filename);
+            if ($total !== 0) {
+                $this->checkSize($total);
             }
 
-            if (file_put_contents($tempChecksumPath, $checksumLine) === false) {
-                $downloadError = 'Failed to write firmware checksum file';
-                @unlink($tempArchivePath);
-                return false;
+            $checksum = $this->downloadSidecar($checksumUrl ?: $url . '.sha256', self::MAX_CHECKSUM_SIZE);
+            $digest = $this->parseChecksum($checksum);
+            if ($expectedChecksum !== null && $expectedChecksum !== ''
+                && !hash_equals('sha256:' . $digest, strtolower($expectedChecksum))) {
+                throw new RuntimeException('Update metadata does not match the firmware checksum');
+            }
+            $signature = $this->downloadSidecar($signatureUrl ?: $url . '.sig', self::SIGNATURE_SIZE);
+            if (strlen($signature) !== self::SIGNATURE_SIZE) {
+                throw new RuntimeException('Invalid firmware signature size');
             }
 
-            if (file_put_contents($tempSignaturePath, $signatureContent) === false) {
-                $downloadError = 'Failed to write firmware signature file';
-                @unlink($tempArchivePath);
-                @unlink($tempChecksumPath);
-                return false;
+            // Never keep the config partition writable while waiting for the network.
+            $this->checkSpace(self::TEMP_DIR, $total ?: self::MAX_SIZE);
+            $input = $this->openDownload($url, 300);
+            $temp = self::TEMP_DIR . '/coyote-download-' . bin2hex(random_bytes(16));
+            $output = @fopen($temp, 'xb');
+            if (!$output) {
+                fclose($input);
+                throw new RuntimeException('Cannot create temporary firmware download in /var/tmp');
             }
-
-            if (!chmod($tempArchivePath, 0644) || !chmod($tempChecksumPath, 0644) || !chmod($tempSignaturePath, 0644)) {
-                $downloadError = 'Failed to write firmware to staging directory';
-                @unlink($tempArchivePath);
-                @unlink($tempChecksumPath);
-                @unlink($tempSignaturePath);
-                return false;
+            try {
+                $lastPublished = 0;
+                while (!feof($input)) {
+                    $chunk = @fread($input, self::DOWNLOAD_CHUNK_SIZE);
+                    if ($chunk === false || ($chunk === '' && !feof($input))) {
+                        throw new RuntimeException('Firmware download interrupted');
+                    }
+                    $size += strlen($chunk);
+                    if ($size > ($total ?: self::MAX_SIZE)) {
+                        throw new RuntimeException('Firmware download exceeds the expected size or 128 MiB limit');
+                    }
+                    if (@fwrite($output, $chunk) !== strlen($chunk)) {
+                        throw new RuntimeException('Insufficient space to download firmware in /var/tmp');
+                    }
+                    if (microtime(true) - $lastPublished >= 0.25) {
+                        $progress('downloading', 'Downloading firmware archive', $total ? 5 + 80 * $size / $total : 5);
+                        $lastPublished = microtime(true);
+                    }
+                }
+            } finally {
+                fclose($input);
+                fclose($output);
             }
-
-            return true;
-        });
-
-        if (!$saved) {
-            return $this->downloadFailure($downloadError ?? 'Failed to write firmware to staging directory', $progressCallback, $size, $knownTotal);
+            if ($total && $size !== $total) {
+                throw new RuntimeException('Firmware download size does not match update metadata');
+            }
+            $progress('verifying_signature', 'Checking firmware signatures and checksums', 90);
+            $result = $this->stageArchive($temp, $filename, $checksum, $signature);
+            $progress('completed', 'Firmware verified and staged successfully', 100);
+            return $result;
+        } catch (RuntimeException $error) {
+            $progress('error', $error->getMessage(), 0);
+            return ['success' => false, 'error' => $error->getMessage()];
+        } finally {
+            if ($temp !== null) {
+                @unlink($temp);
+            }
         }
-
-        $this->publishDownloadProgress([
-            'active' => true,
-            'success' => null,
-            'phase' => 'verifying_signature',
-            'message' => 'Verifying firmware signature',
-            'percent' => 90.0,
-            'downloaded_bytes' => $size,
-            'total_bytes' => $knownTotal,
-            'error' => null,
-        ], $progressCallback);
-
-        if (!$this->verifySignature($tempArchivePath, $tempSignaturePath)) {
-            $this->cleanupFiles([$tempArchivePath, $tempChecksumPath, $tempSignaturePath]);
-            return $this->downloadFailure('Firmware signature verification failed', $progressCallback, $size, $knownTotal);
-        }
-
-        $this->publishDownloadProgress([
-            'active' => true,
-            'success' => null,
-            'phase' => 'validating_archive',
-            'message' => 'Validating firmware archive contents',
-            'percent' => 94.0,
-            'downloaded_bytes' => $size,
-            'total_bytes' => $knownTotal,
-            'error' => null,
-        ], $progressCallback);
-
-        if (!$this->validateArchive($tempArchivePath)) {
-            $this->cleanupFiles([$tempArchivePath, $tempChecksumPath, $tempSignaturePath]);
-            return $this->downloadFailure('Firmware archive validation failed', $progressCallback, $size, $knownTotal);
-        }
-
-        $this->publishDownloadProgress([
-            'active' => true,
-            'success' => null,
-            'phase' => 'finalizing',
-            'message' => 'Finalizing staged firmware files',
-            'percent' => 97.0,
-            'downloaded_bytes' => $size,
-            'total_bytes' => $knownTotal,
-            'error' => null,
-        ], $progressCallback);
-
-        $finalized = $this->withConfigWritable(static function () use (
-            $stagingChecksumPath,
-            $stagingPath,
-            $stagingSignaturePath,
-            $tempArchivePath,
-            $tempChecksumPath,
-            $tempSignaturePath
-        ): bool {
-            @unlink($stagingPath);
-            @unlink($stagingChecksumPath);
-            @unlink($stagingSignaturePath);
-
-            if (!rename($tempArchivePath, $stagingPath)) {
-                return false;
-            }
-
-            if (!rename($tempChecksumPath, $stagingChecksumPath)) {
-                @unlink($stagingPath);
-                return false;
-            }
-
-            if (!rename($tempSignaturePath, $stagingSignaturePath)) {
-                @unlink($stagingPath);
-                @unlink($stagingChecksumPath);
-                return false;
-            }
-
-            return true;
-        });
-
-        if (!$finalized) {
-            $this->cleanupFiles([$tempArchivePath, $tempChecksumPath, $tempSignaturePath]);
-            return $this->downloadFailure('Failed to finalize staged firmware files', $progressCallback, $size, $knownTotal);
-        }
-
-        $this->publishDownloadProgress([
-            'active' => false,
-            'success' => true,
-            'phase' => 'completed',
-            'message' => 'Firmware downloaded and staged successfully',
-            'percent' => 100.0,
-            'downloaded_bytes' => $size,
-            'total_bytes' => $knownTotal,
-            'error' => null,
-        ], $progressCallback);
-
-        return [
-            'success' => true,
-            'path' => $stagingPath,
-            'size' => $size,
-        ];
     }
 
-    public function uploadUpdate(array $uploadedFile): array
+    public function uploadUpdate(array $archive, array $checksum = [], array $signature = []): array
     {
-        if (!isset($uploadedFile['tmp_name']) || !isset($uploadedFile['name'])) {
-            return ['success' => false, 'error' => 'No file uploaded'];
-        }
-
-        if ($uploadedFile['error'] !== UPLOAD_ERR_OK) {
-            return ['success' => false, 'error' => 'File upload error: ' . $uploadedFile['error']];
-        }
-
-        $tmpPath = $uploadedFile['tmp_name'];
-        $size = filesize($tmpPath);
-
-        if ($size < self::MIN_SIZE || $size > self::MAX_SIZE) {
-            return ['success' => false, 'error' => 'File size must be between 10MB and 500MB'];
-        }
-
-        if (!$this->ensureStagingDir()) {
-            return ['success' => false, 'error' => 'Failed to create staging directory'];
-        }
-
-        $filename = basename($uploadedFile['name']);
-        if (!str_ends_with($filename, '.tar.gz')) {
-            return ['success' => false, 'error' => 'File must be a .tar.gz archive'];
-        }
-
-        $stagingPath = self::STAGING_DIR . '/' . $filename;
-
-        $moved = $this->withConfigWritable(static function () use ($tmpPath, $stagingPath): bool {
-            if (!move_uploaded_file($tmpPath, $stagingPath)) {
-                return false;
+        try {
+            foreach (['archive' => $archive, 'checksum' => $checksum, 'signature' => $signature] as $label => $file) {
+                $error = $file['error'] ?? UPLOAD_ERR_NO_FILE;
+                if ($error !== UPLOAD_ERR_OK) {
+                    $reason = match ($error) {
+                        UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => 'exceeds the upload size limit of 128 MiB',
+                        UPLOAD_ERR_PARTIAL => 'was only partially uploaded',
+                        UPLOAD_ERR_NO_TMP_DIR, UPLOAD_ERR_CANT_WRITE => 'could not be saved in /var/tmp. Check free space',
+                        UPLOAD_ERR_NO_FILE => 'is required',
+                        default => 'upload failed',
+                    };
+                    throw new RuntimeException("Firmware $label $reason");
+                }
+                if (!is_string($file['tmp_name'] ?? null) || !is_uploaded_file($file['tmp_name'])
+                    || !is_string($file['name'] ?? null)) {
+                    throw new RuntimeException("Invalid firmware $label upload");
+                }
             }
 
-            chmod($stagingPath, 0644);
-            return true;
-        });
+            $name = $archive['name'];
+            $this->checkFilename($name);
+            if ($checksum['name'] !== $name . '.sha256' || $signature['name'] !== $name . '.sig') {
+                throw new RuntimeException('Select the matching .tar.gz.sha256 and .tar.gz.sig files');
+            }
+            return $this->stageArchive(
+                $archive['tmp_name'],
+                $name,
+                $this->readSidecar($checksum['tmp_name'], self::MAX_CHECKSUM_SIZE),
+                $this->readSidecar($signature['tmp_name'], self::SIGNATURE_SIZE)
+            );
+        } catch (RuntimeException $error) {
+            return ['success' => false, 'error' => $error->getMessage()];
+        }
+    }
 
-        if (!$moved) {
-            return ['success' => false, 'error' => 'Failed to move uploaded file to staging'];
+    /** CLI input must be a local file with adjacent release sidecars. */
+    public function stageLocalUpdate(string $path): array
+    {
+        try {
+            $this->checkFilename(basename($path));
+            if (!stream_is_local($path) || !is_file($path) || is_link($path)) {
+                throw new RuntimeException('A regular local firmware archive is required');
+            }
+            return $this->stageArchive(
+                $path,
+                basename($path),
+                $this->readSidecar($path . '.sha256', self::MAX_CHECKSUM_SIZE),
+                $this->readSidecar($path . '.sig', self::SIGNATURE_SIZE)
+            );
+        } catch (RuntimeException $error) {
+            return ['success' => false, 'error' => $error->getMessage()];
+        }
+    }
+
+    private function stageArchive(string $source, string $name, string $checksum, string $signature): array
+    {
+        $size = (int)filesize($source);
+        $this->checkSize($size);
+        $digest = $this->parseChecksum($checksum);
+        if (strlen($signature) !== self::SIGNATURE_SIZE) {
+            throw new RuntimeException('Invalid firmware signature size');
         }
 
-        if (!$this->validateArchive($stagingPath)) {
-            $this->withConfigWritable(static function () use ($stagingPath): bool {
-                $archiveRemoved = !file_exists($stagingPath) || @unlink($stagingPath);
-                $checksumPath = $stagingPath . '.sha256';
-                $checksumRemoved = !file_exists($checksumPath) || @unlink($checksumPath);
-                return $archiveRemoved && $checksumRemoved;
+        return $this->withStagingLock(function () use ($source, $name, $size, $digest, $signature): array {
+            if ($this->stagedArchives()) {
+                throw new RuntimeException('Discard the staged update before staging another one');
+            }
+            $this->checkSpace(dirname($this->stagingDir), $size);
+            $path = $this->stagingDir . '/' . $name;
+            $part = $path . '.part';
+            $this->withConfigWritable(function () use ($source, $part, $size, $digest, $name, $signature): void {
+                if (!is_dir($this->stagingDir) || !is_writable($this->stagingDir)) {
+                    if (!$this->priv->initFirmwareStaging()['success']) {
+                        throw new RuntimeException('Cannot initialize firmware staging directory');
+                    }
+                }
+
+                // A stale flag must never activate a newly staged archive.
+                $this->removeFiles([$this->stagingDir . '/.apply', $part, $part . '.sha256', $part . '.sig']);
+                try {
+                    $this->copyArchive($source, $part, $size);
+                    $this->writeNewFile($part . '.sha256', $digest . '  ' . $name . "\n");
+                    $this->writeNewFile($part . '.sig', $signature);
+                } catch (RuntimeException $error) {
+                    $this->removeFiles([$part, $part . '.sha256', $part . '.sig']);
+                    throw $error;
+                }
             });
 
-            return ['success' => false, 'error' => 'Archive validation failed - missing required components'];
-        }
-
-        $archiveChecksum = hash_file('sha256', $stagingPath);
-        if (!is_string($archiveChecksum) || $archiveChecksum === '') {
-            $this->withConfigWritable(static function () use ($stagingPath): bool {
-                return !file_exists($stagingPath) || @unlink($stagingPath);
-            });
-
-            return ['success' => false, 'error' => 'Failed to compute archive checksum'];
-        }
-
-        $checksumPath = $stagingPath . '.sha256';
-        $checksumLine = $archiveChecksum . '  ' . basename($stagingPath) . PHP_EOL;
-        $checksumWritten = $this->withConfigWritable(static function () use ($checksumLine, $checksumPath): bool {
-            if (file_put_contents($checksumPath, $checksumLine) === false) {
-                return false;
+            try {
+                $this->verifyArchive($part);
+                // Publish the archive last so a partial set is never selectable.
+                $this->withConfigWritable(function () use ($part, $path): void {
+                    foreach (['.sha256', '.sig', ''] as $suffix) {
+                        if (!@rename($part . $suffix, $path . $suffix)) {
+                            throw new RuntimeException('Failed to finalize staged firmware files');
+                        }
+                    }
+                });
+            } catch (RuntimeException $error) {
+                $this->withConfigWritable(function () use ($part, $path): void {
+                    $this->removeFiles([$part, $part . '.sha256', $part . '.sig', $path . '.sha256', $path . '.sig', $path]);
+                });
+                throw $error;
             }
 
-            return chmod($checksumPath, 0644);
+            return ['success' => true, 'path' => $path, 'size' => $size];
         });
+    }
 
-        if (!$checksumWritten) {
-            $this->withConfigWritable(static function () use ($checksumPath, $stagingPath): bool {
-                $archiveRemoved = !file_exists($stagingPath) || @unlink($stagingPath);
-                $checksumRemoved = !file_exists($checksumPath) || @unlink($checksumPath);
-                return $archiveRemoved && $checksumRemoved;
-            });
-
-            return ['success' => false, 'error' => 'Failed to write archive checksum'];
+    private function copyArchive(string $source, string $destination, int $size): void
+    {
+        $input = @fopen($source, 'rb');
+        $output = @fopen($destination, 'xb');
+        try {
+            if (!$input || !$output || @stream_copy_to_stream($input, $output, $size + 1) !== $size
+                || !fflush($output) || !chmod($destination, 0644)) {
+                throw new RuntimeException('Failed to copy firmware to the config partition');
+            }
+        } finally {
+            if ($input) {
+                fclose($input);
+            }
+            if ($output) {
+                fclose($output);
+            }
         }
-
-        return [
-            'success' => true,
-            'path' => $stagingPath,
-            'size' => $size,
-        ];
     }
 
     public function getStagedUpdate(): ?array
     {
-        if (!is_dir(self::STAGING_DIR)) {
+        $files = $this->stagedArchives();
+        if (!$files) {
             return null;
         }
-
-        $files = glob(self::STAGING_DIR . '/*.tar.gz');
-
-        if (empty($files)) {
-            return null;
-        }
-
-        $file = $files[0];
-
+        $path = $files[0];
         return [
-            'path' => $file,
-            'filename' => basename($file),
-            'size' => filesize($file),
-            'date' => date('Y-m-d H:i:s', filemtime($file)),
+            'path' => $path,
+            'filename' => basename($path),
+            'size' => (int)@filesize($path),
+            'date' => date('Y-m-d H:i:s', (int)@filemtime($path)),
+            'ambiguous' => count($files) !== 1,
         ];
+    }
+
+    private function stagedArchives(): array
+    {
+        return glob($this->stagingDir . '/*.tar.gz') ?: [];
     }
 
     public function clearStaged(): bool
     {
-        if (!is_dir(self::STAGING_DIR)) {
+        if (!is_dir($this->stagingDir)) {
             return true;
         }
-
-        $files = glob(self::STAGING_DIR . '/*');
-        if ($files === false || empty($files)) {
+        try {
+            $this->withStagingLock(function (): array {
+                $this->withConfigWritable(function (): void {
+                    $this->removeFiles([$this->stagingDir . '/.apply']);
+                    $files = glob($this->stagingDir . '/*.tar.gz*');
+                    if ($files === false) {
+                        throw new RuntimeException('Cannot list staged firmware files');
+                    }
+                    $this->removeFiles($files);
+                });
+                return [];
+            });
             return true;
+        } catch (RuntimeException $error) {
+            return false;
         }
-
-        return $this->withConfigWritable(static function () use ($files): bool {
-            $success = true;
-            foreach ($files as $file) {
-                if (is_file($file) && !@unlink($file)) {
-                    $success = false;
-                }
-            }
-
-            return $success;
-        });
     }
 
     public function applyUpdate(): array
     {
-        $staged = $this->getStagedUpdate();
+        try {
+            return $this->withStagingLock(function (): array {
+                $this->verifyStagedArchive();
+                $flag = $this->stagingDir . '/.apply';
+                if (file_exists($flag) || is_link($flag)) {
+                    throw new RuntimeException('Firmware activation is already pending. Reboot or discard this update');
+                }
+                try {
+                    $this->withConfigWritable(function () use ($flag): void {
+                        $this->writeNewFile($flag, date('c'));
+                    });
+                    $result = $this->priv->reboot();
+                    if (!$result['success']) {
+                        throw new RuntimeException('Failed to trigger reboot: ' . $result['output']);
+                    }
+                } catch (RuntimeException $error) {
+                    $this->withConfigWritable(fn() => $this->removeFiles([$flag]));
+                    throw $error;
+                }
 
-        if (!$staged) {
-            return ['success' => false, 'error' => 'No staged firmware update found'];
-        }
-
-        if (!$this->validateArchive($staged['path'])) {
-            return ['success' => false, 'error' => 'Staged firmware failed validation'];
-        }
-
-        $flagFile = self::STAGING_DIR . '/.apply';
-        $flagWritten = $this->withConfigWritable(static function () use ($flagFile): bool {
-            return file_put_contents($flagFile, date('c')) !== false;
-        });
-
-        if (!$flagWritten) {
-            return ['success' => false, 'error' => 'Failed to write apply flag'];
-        }
-
-        $result = $this->priv->reboot();
-
-        if (!$result['success']) {
-            $this->withConfigWritable(static function () use ($flagFile): bool {
-                return !file_exists($flagFile) || @unlink($flagFile);
+                return ['success' => true];
             });
-
-            return ['success' => false, 'error' => 'Failed to trigger reboot: ' . $result['output']];
+        } catch (RuntimeException $error) {
+            return ['success' => false, 'error' => $error->getMessage()];
         }
-
-        return ['success' => true];
     }
 
-    private function ensureStagingDir(): bool
+    public function hasPreviousFirmware(): bool
     {
-        if (is_dir(self::STAGING_DIR) && is_writable(self::STAGING_DIR)) {
-            return true;
+        foreach (['boot/vmlinuz.prev', 'boot/initramfs.gz.prev', $this->previousImage()] as $path) {
+            if (file_exists($this->bootDir . '/' . $path)) {
+                return true;
+            }
         }
+        return false;
+    }
 
-        if (!$this->remountConfig(true)) {
-            return false;
+    /** Match the boot menu's fallback for releases staged by older firmware. */
+    private function previousImage(): string
+    {
+        if (!file_exists($this->bootDir . '/firmware/previous.squashfs')
+            && is_file($this->bootDir . '/firmware/backup.squashfs')) {
+            return 'firmware/backup.squashfs';
         }
+        return 'firmware/previous.squashfs';
+    }
 
-        $initialized = false;
-        $remountedReadOnly = false;
-
+    /** Check the actual on-disk boot set or the complete staged release. */
+    public function verifyFirmware(string $slot = 'current'): array
+    {
         try {
-            $result = $this->priv->initFirmwareStaging();
-            $initialized = $result['success'] && is_dir(self::STAGING_DIR) && is_writable(self::STAGING_DIR);
-        } finally {
-            $remountedReadOnly = $this->remountConfig(false);
+            if ($slot === 'staged') {
+                return $this->withStagingLock(function (): array {
+                    $this->verifyStagedArchive();
+                    return ['success' => true];
+                });
+            }
+            $paths = match ($slot) {
+                'current' => ['boot/vmlinuz', 'boot/initramfs.gz', 'firmware/current.squashfs'],
+                'previous' => ['boot/vmlinuz.prev', 'boot/initramfs.gz.prev', $this->previousImage()],
+                default => throw new RuntimeException('Choose current, previous or staged firmware'),
+            };
+            foreach ($paths as $path) {
+                $this->verifySignedFile($this->bootDir . '/' . $path, $path);
+            }
+            return ['success' => true];
+        } catch (RuntimeException $error) {
+            return ['success' => false, 'error' => $error->getMessage()];
         }
-
-        return $initialized && $remountedReadOnly;
     }
 
-    private function withConfigWritable(callable $operation): bool
+    private function verifyStagedArchive(): void
     {
-        if (!$this->remountConfig(true)) {
-            return false;
+        $files = $this->stagedArchives();
+        if (count($files) !== 1 || is_link($this->stagingDir)) {
+            throw new RuntimeException('Exactly one staged firmware archive is required');
         }
+        $this->checkFilename(basename($files[0]));
+        $this->verifyArchive($files[0]);
+    }
 
-        $operationResult = false;
-        $remountedReadOnly = false;
-
+    private function verifySignedFile(string $path, string $label): void
+    {
+        if (!is_file($path) || is_link($path) || filesize($path) <= 0 || filesize($path) > self::MAX_EXPANDED_SIZE) {
+            throw new RuntimeException("Missing or invalid $label");
+        }
         try {
-            $operationResult = (bool)$operation();
+            $checksum = $this->parseChecksum($this->readSidecar($path . '.sha256', self::MAX_CHECKSUM_SIZE));
+            $actual = @hash_file('sha256', $path);
+            if (!$actual || !hash_equals($checksum, $actual)) {
+                throw new RuntimeException('SHA-256 checksum mismatch');
+            }
+            if (!is_file($this->publicKey) || !is_readable($this->publicKey)) {
+                throw new RuntimeException('Firmware signing public key is unavailable');
+            }
+            $signature = $this->readSidecar($path . '.sig', self::SIGNATURE_SIZE);
+            if (strlen($signature) !== self::SIGNATURE_SIZE) {
+                throw new RuntimeException('Invalid signature size');
+            }
+            exec(
+                '/usr/bin/openssl pkeyutl -verify -pubin -inkey ' . escapeshellarg($this->publicKey)
+                . ' -rawin -in ' . escapeshellarg($path) . ' -sigfile ' . escapeshellarg($path . '.sig') . ' 2>&1',
+                $output,
+                $status
+            );
+            if ($status !== 0) {
+                throw new RuntimeException('Ed25519 signature verification failed');
+            }
+        } catch (RuntimeException $error) {
+            throw new RuntimeException($label . ': ' . $error->getMessage());
+        }
+    }
+
+    private function verifyArchive(string $path): void
+    {
+        $this->checkSize((int)@filesize($path));
+        // Authenticate before passing any bytes to tar.
+        $this->verifySignedFile($path, 'Firmware archive');
+
+        $expected = [];
+        foreach (self::COMPONENTS as $component) {
+            $expected[$component] = self::MAX_EXPANDED_SIZE;
+            $expected[$component . '.sha256'] = self::MAX_CHECKSUM_SIZE;
+            $expected[$component . '.sig'] = self::SIGNATURE_SIZE;
+        }
+        $tar = 'LC_ALL=C /bin/tar ';
+        $list = @popen($tar . '-tvzf ' . escapeshellarg($path) . ' 2>&1', 'r');
+        if (!$list) {
+            throw new RuntimeException('Cannot inspect the firmware archive');
+        }
+
+        $remaining = $expected;
+        $expanded = 0;
+        try {
+            // Both BusyBox and GNU tar print mode, owner, size, date, time and name.
+            while (($line = fgets($list, 512)) !== false) {
+                if (!preg_match('/^-[^ ]+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(\S+)$/D', rtrim($line, "\r\n"), $match)) {
+                    throw new RuntimeException('Invalid archive entry. Only regular files are allowed');
+                }
+                $name = $match[2];
+                $size = (int)$match[1];
+                if (!isset($remaining[$name]) || $size <= 0 || $size > $remaining[$name]) {
+                    throw new RuntimeException('Unexpected, duplicated or incorrectly sized firmware archive entry');
+                }
+                $expanded += $size;
+                if ($expanded > self::MAX_EXPANDED_SIZE) {
+                    throw new RuntimeException('Expanded firmware archive exceeds 160 MiB');
+                }
+                unset($remaining[$name]);
+            }
         } finally {
-            $remountedReadOnly = $this->remountConfig(false);
+            $status = pclose($list);
+        }
+        if ($status !== 0 || $remaining) {
+            throw new RuntimeException('Invalid archive or missing firmware components, signatures or checksums');
         }
 
-        return $operationResult && $remountedReadOnly;
+        $this->checkSpace(self::TEMP_DIR, $expanded);
+        $scratch = self::TEMP_DIR . '/coyote-verify-' . bin2hex(random_bytes(16));
+        if (!@mkdir($scratch, 0700)) {
+            throw new RuntimeException('Cannot create firmware verification directory in /var/tmp');
+        }
+        try {
+            exec(
+                $tar . '-xzf ' . escapeshellarg($path) . ' -C ' . escapeshellarg($scratch)
+                . ' ' . implode(' ', array_keys($expected)) . ' 2>&1',
+                $output,
+                $status
+            );
+            if ($status !== 0) {
+                throw new RuntimeException('Cannot extract firmware for verification. Check /var/tmp free space');
+            }
+            foreach (self::COMPONENTS as $component) {
+                $this->verifySignedFile($scratch . '/' . $component, $component);
+            }
+        } finally {
+            foreach ($expected as $name => $limit) {
+                @unlink($scratch . '/' . $name);
+            }
+            @rmdir($scratch);
+        }
     }
 
-    private function remountConfig(bool $writable): bool
+    private function checkFilename(string $name): void
     {
-        $result = $writable
-            ? $this->priv->mountConfigRw()
-            : $this->priv->mountConfigRo();
-
-        return $result['success'];
+        if (!preg_match('/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,180}\.tar\.gz\z/', $name)) {
+            throw new RuntimeException('Select a signed firmware .tar.gz archive');
+        }
     }
 
-    private function publishDownloadProgress(array $progress, ?callable $progressCallback = null): void
+    private function checkSize(int $size): void
     {
-        $progress['updated_at'] = date('c');
-
-        $json = json_encode($progress);
-        if (!is_string($json)) {
-            return;
-        }
-
-        $tempPath = self::DOWNLOAD_PROGRESS_FILE . '.tmp';
-        if (@file_put_contents($tempPath, $json, LOCK_EX) !== false) {
-            @rename($tempPath, self::DOWNLOAD_PROGRESS_FILE);
-        }
-
-        if ($progressCallback !== null) {
-            $progressCallback($progress);
+        if ($size < self::MIN_SIZE || $size > self::MAX_SIZE) {
+            throw new RuntimeException('Firmware archive must be between 10 and 128 MiB');
         }
     }
 
-    private function downloadFailure(
-        string $error,
-        ?callable $progressCallback,
-        int $downloadedBytes = 0,
-        int $totalBytes = 0
-    ): array {
-        $this->publishDownloadProgress([
-            'active' => false,
-            'success' => false,
-            'phase' => 'error',
-            'message' => $error,
-            'percent' => 0.0,
-            'downloaded_bytes' => $downloadedBytes,
-            'total_bytes' => $totalBytes,
-            'error' => $error,
-        ], $progressCallback);
-
-        return ['success' => false, 'error' => $error];
-    }
-
-    private function downloadSmallFile(string $url, int $timeoutSeconds): ?string
+    private function checkSpace(string $directory, int $bytes): void
     {
+        $free = @disk_free_space($directory);
+        if ($free === false || $free < $bytes + 1048576) {
+            throw new RuntimeException("Insufficient free space in $directory for firmware");
+        }
+    }
+
+    private function readSidecar(string $path, int $limit): string
+    {
+        $label = $limit === self::SIGNATURE_SIZE ? 'signature (.sig)' : 'checksum (.sha256)';
+        if (!is_file($path) || is_link($path)) {
+            throw new RuntimeException("Missing firmware $label file");
+        }
+        $contents = @file_get_contents($path, false, null, 0, $limit + 1);
+        if ($contents === false || $contents === '' || strlen($contents) > $limit) {
+            throw new RuntimeException("Invalid firmware $label file");
+        }
+        return $contents;
+    }
+
+    private function parseChecksum(string $contents): string
+    {
+        // Build-time sha256sum paths can differ from installed/staged filenames.
+        if (!preg_match('/\A([a-f0-9]{64})(?: +[^\r\n\x00]+)?\n?\z/', $contents, $match)) {
+            throw new RuntimeException('Invalid firmware SHA-256 checksum file');
+        }
+        return $match[1];
+    }
+
+    private function openDownload(string $url, int $timeout)
+    {
+        if (!filter_var($url, FILTER_VALIDATE_URL) || parse_url($url, PHP_URL_SCHEME) !== 'https') {
+            throw new RuntimeException('A valid HTTPS firmware URL is required');
+        }
         $context = stream_context_create([
             'http' => [
-                'timeout' => $timeoutSeconds,
+                'timeout' => $timeout,
+                'follow_location' => 0,
                 'user_agent' => 'CoyoteLinux/' . $this->getCurrentVersion(),
             ],
         ]);
-
-        $data = @file_get_contents($url, false, $context);
-        if ($data === false) {
-            return null;
+        $stream = @fopen($url, 'rb', false, $context);
+        if (!$stream) {
+            throw new RuntimeException('Cannot download firmware or verification files from the update server');
         }
-
-        return $data;
+        return $stream;
     }
 
-    private function extractSha256FromSidecar(string $content): ?string
+    private function downloadSidecar(string $url, int $limit): string
     {
-        if (!preg_match('/\b([a-fA-F0-9]{64})\b/', $content, $matches)) {
-            return null;
+        $input = $this->openDownload($url, 30);
+        try {
+            $data = @stream_get_contents($input, $limit + 1);
+            if ($data === false || $data === '' || strlen($data) > $limit || !feof($input)) {
+                throw new RuntimeException('Missing, truncated or oversized firmware verification file');
+            }
+            return $data;
+        } finally {
+            fclose($input);
         }
-
-        return strtolower($matches[1]);
     }
 
-    private function verifySignature(string $filePath, string $signaturePath): bool
+    private function withStagingLock(callable $operation): array
     {
-        if (!is_file(self::SIGNING_PUBLIC_KEY)) {
-            return false;
+        // A directory lock works on read-only ext4 and is shared by CLI, TUI and FastCGI.
+        $lock = @fopen(dirname($this->stagingDir), 'r');
+        if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+            throw new RuntimeException('Cannot lock firmware staging. Check the config partition or try again later');
         }
-
-        $output = [];
-        $returnCode = 0;
-        exec(
-            'openssl pkeyutl -verify -pubin -inkey ' . escapeshellarg(self::SIGNING_PUBLIC_KEY) .
-            ' -rawin -in ' . escapeshellarg($filePath) .
-            ' -sigfile ' . escapeshellarg($signaturePath) . ' 2>&1',
-            $output,
-            $returnCode
-        );
-
-        return $returnCode === 0;
+        try {
+            clearstatcache();
+            if (is_link($this->stagingDir)) {
+                throw new RuntimeException('Invalid firmware staging directory');
+            }
+            return $operation();
+        } finally {
+            fclose($lock);
+        }
     }
 
-    private function cleanupFiles(array $paths): void
+    private function withConfigWritable(callable $operation): void
     {
-        $this->withConfigWritable(static function () use ($paths): bool {
-            $success = true;
-
-            foreach ($paths as $path) {
-                if (!is_string($path) || $path === '') {
-                    continue;
-                }
-
-                if (file_exists($path) && !@unlink($path)) {
-                    $success = false;
+        // Serialize the short remount windows with config saves and backups.
+        ConfigLock::run(function () use ($operation): void {
+            if (!$this->priv->mountConfigRw()['success']) {
+                throw new RuntimeException('Cannot remount the config partition read-write');
+            }
+            try {
+                $operation();
+            } finally {
+                if (!$this->priv->mountConfigRo()['success']) {
+                    throw new RuntimeException('Cannot restore the config partition to read-only');
                 }
             }
-
-            return $success;
         });
     }
 
-    private function validateArchive(string $path): bool
+    private function removeFiles(array $paths): void
     {
-        if (!file_exists($path)) {
-            return false;
-        }
-
-        $output = [];
-        $returnCode = 0;
-        exec('tar -tzf ' . escapeshellarg($path) . ' 2>&1', $output, $returnCode);
-
-        if ($returnCode !== 0) {
-            return false;
-        }
-
-        $contents = implode("\n", $output);
-
-        $requiredFiles = ['vmlinuz', 'initramfs.img', 'firmware.squashfs'];
-        foreach ($requiredFiles as $required) {
-            if (strpos($contents, $required) === false) {
-                return false;
+        foreach ($paths as $path) {
+            if ((file_exists($path) || is_link($path)) && !@unlink($path)) {
+                throw new RuntimeException('Failed to remove staged firmware files');
             }
         }
+    }
 
-        return true;
+    private function writeNewFile(string $path, string $data): void
+    {
+        $file = @fopen($path, 'xb');
+        if (!$file) {
+            throw new RuntimeException('Cannot create firmware metadata file');
+        }
+        try {
+            if (@fwrite($file, $data) !== strlen($data) || !fflush($file) || !chmod($path, 0644)) {
+                throw new RuntimeException('Cannot save firmware metadata file');
+            }
+        } finally {
+            fclose($file);
+        }
+    }
+
+    private function publishDownloadProgress(array $progress, ?callable $progressCallback): void
+    {
+        $progress['updated_at'] = date('c');
+        $json = json_encode($progress);
+        $temp = is_string($json) ? @tempnam(dirname($this->progressFile), 'coyote-progress-') : false;
+        if ($temp !== false) {
+            if (@file_put_contents($temp, $json) !== strlen($json) || !@rename($temp, $this->progressFile)) {
+                @unlink($temp);
+            }
+        }
+        if ($progressCallback !== null) {
+            $progressCallback($progress);
+        }
     }
 }

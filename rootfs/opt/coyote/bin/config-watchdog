@@ -1,0 +1,23 @@
+#!/usr/bin/env php
+<?php
+
+use Coyote\System\ConfigLock;
+use Coyote\WebAdmin\Service\ApplyService;
+
+require_once dirname(__DIR__) . '/webadmin/src/bootstrap.php';
+
+$watchdog = new ApplyService();
+while (true) {
+    try {
+        if (ConfigLock::pending()) {
+            $watchdog->recover();
+        }
+        if (!touch(ConfigLock::runningDir() . '/watchdog')) {
+            exit(1);
+        }
+    } catch (Throwable $error) {
+        syslog(LOG_ERR, 'Configuration recovery failed: ' . $error->getMessage());
+        sleep(5);
+    }
+    sleep(1);
+}

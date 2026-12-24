@@ -4,9 +4,11 @@ namespace Coyote\WebAdmin\Controller;
 
 use Coyote\Certificate\CertificateInfo;
 use Coyote\Certificate\CertificateStore;
-use Coyote\WebAdmin\Service\ConfigService;
-use Coyote\WebAdmin\Service\ApplyService;
+use Coyote\Config\RunningConfig;
+use Coyote\LoadBalancer\HaproxyConfig;
 use Coyote\System\Services;
+use Coyote\WebAdmin\Service\ConfigService;
+use InvalidArgumentException;
 
 /**
  * Load balancer configuration controller.
@@ -16,13 +18,11 @@ use Coyote\System\Services;
 class LoadBalancerController extends BaseController
 {
     private ConfigService $configService;
-    private ApplyService $applyService;
 
     public function __construct()
     {
         parent::__construct();
         $this->configService = new ConfigService();
-        $this->applyService = new ApplyService();
     }
 
     // ── Overview ───────────────────────────────────────────────────────
@@ -75,28 +75,23 @@ class LoadBalancerController extends BaseController
         $config = $this->configService->getWorkingConfig();
         $lb = $config->get('loadbalancer', []);
 
-        $lb['enabled'] = $this->post('enabled') === '1';
-        $lb['defaults'] = [
-            'mode' => in_array($this->post('default_mode'), ['http', 'tcp'], true)
-                ? $this->post('default_mode') : 'http',
-            'timeout_connect' => $this->sanitizeTimeout($this->post('timeout_connect', '5s')),
-            'timeout_client' => $this->sanitizeTimeout($this->post('timeout_client', '50s')),
-            'timeout_server' => $this->sanitizeTimeout($this->post('timeout_server', '50s')),
-        ];
-        $lb['stats'] = [
-            'enabled' => $this->post('stats_enabled') === '1',
-            'port' => max(1, min(65535, (int)$this->post('stats_port', '8404'))),
-            'uri' => $this->post('stats_uri', '/stats') ?: '/stats',
-        ];
-
-        $config->set('loadbalancer', $lb);
-
-        if ($this->configService->saveWorkingConfig($config)) {
-            $this->flash('success', 'Load balancer settings saved');
-        } else {
-            $this->flash('error', 'Failed to save configuration');
+        try {
+            $lb['enabled'] = $this->checked('enabled');
+            $lb['defaults'] = [
+                'mode' => $this->post('default_mode', 'http'),
+                'timeout_connect' => $this->post('timeout_connect', '5s'),
+                'timeout_client' => $this->post('timeout_client', '50s'),
+                'timeout_server' => $this->post('timeout_server', '50s'),
+            ];
+            $lb['stats'] = [
+                'enabled' => $this->checked('stats_enabled'),
+                'port' => $this->number($this->post('stats_port', '8404'), 'statistics port'),
+                'uri' => $this->post('stats_uri', '/stats'),
+            ];
+            $this->save($config, $lb, 'Load balancer settings saved');
+        } catch (InvalidArgumentException $e) {
+            $this->flash('error', $e->getMessage());
         }
-
         $this->redirect('/loadbalancer/settings');
     }
 
@@ -108,7 +103,7 @@ class LoadBalancerController extends BaseController
         $backends = $config->get('loadbalancer.backends', []);
 
         $data = [
-            'frontend' => null,
+            'frontend' => ['mode' => $config->get('loadbalancer.defaults.mode', 'http')],
             'isNew' => true,
             'backendNames' => array_keys($backends),
             'serverCerts' => $this->getServerCertificates(),
@@ -142,50 +137,34 @@ class LoadBalancerController extends BaseController
 
     public function saveFrontend(array $params = []): void
     {
-        $name = trim($this->post('name', ''));
-        $isNew = $this->post('is_new') === '1';
+        $this->saveProxy('frontend', $params);
+    }
 
-        $errors = $this->validateFrontendInput($name, $isNew);
-        if (!empty($errors)) {
-            $this->flash('error', implode('. ', $errors));
-            $this->redirect($isNew ? '/loadbalancer/frontend/new' : '/loadbalancer/frontend/' . urlencode($name));
-            return;
-        }
-
-        $config = $this->configService->getWorkingConfig();
-        $lb = $config->get('loadbalancer', []);
-
-        $frontendConfig = [
-            'bind' => trim($this->post('bind', '*:80')),
-            'mode' => in_array($this->post('mode'), ['http', 'tcp'], true)
-                ? $this->post('mode') : 'http',
-            'backend' => trim($this->post('default_backend', '')),
-            'ssl_cert' => trim($this->post('ssl_cert', '')),
-            'http_request_add_header' => $this->post('forward_headers') === '1',
-            'maxconn' => (int)$this->post('maxconn', '0') ?: null,
-            'acls' => [],
-            'use_backend' => [],
+    private function frontendInput(array $existing): array
+    {
+        $frontend = [
+            'bind' => $this->post('bind', ''),
+            'mode' => $this->post('mode', 'http'),
+            'backend' => $this->post('default_backend', ''),
+            'http_request_add_header' => $this->checked('forward_headers'),
+            'acls' => $existing['acls'] ?? [],
+            'use_backend' => $existing['use_backend'] ?? [],
         ];
-
-        if (empty($frontendConfig['ssl_cert'])) {
-            unset($frontendConfig['ssl_cert']);
+        if (isset($existing['timeout_client'])) {
+            $frontend['timeout_client'] = $existing['timeout_client'];
         }
-        if ($frontendConfig['maxconn'] === null) {
-            unset($frontendConfig['maxconn']);
+        $cert = $this->post('ssl_cert', '');
+        if ($cert !== '') {
+            if (!is_string($cert) || ((new CertificateStore())->get($cert)['type'] ?? '') !== CertificateStore::DIR_SERVER) {
+                throw new InvalidArgumentException('Select an available server certificate or explicitly disable TLS');
+            }
+            $frontend['ssl_cert'] = $cert;
         }
-
-        $lb['frontends'][$name] = $frontendConfig;
-        $config->set('loadbalancer', $lb);
-
-        if ($this->configService->saveWorkingConfig($config)) {
-            $this->flash('success', $isNew
-                ? "Frontend '{$name}' created"
-                : "Frontend '{$name}' updated");
-        } else {
-            $this->flash('error', 'Failed to save configuration');
+        $limit = $this->post('maxconn', '');
+        if ($limit !== '' && $limit !== '0') {
+            $frontend['maxconn'] = $this->number($limit, 'maximum connections');
         }
-
-        $this->redirect('/loadbalancer/frontend/' . urlencode($name));
+        return $frontend;
     }
 
     public function deleteFrontend(array $params = []): void
@@ -201,12 +180,10 @@ class LoadBalancerController extends BaseController
         }
 
         unset($lb['frontends'][$name]);
-        $config->set('loadbalancer', $lb);
-
-        if ($this->configService->saveWorkingConfig($config)) {
-            $this->flash('success', "Frontend '{$name}' deleted");
-        } else {
-            $this->flash('error', 'Failed to save configuration');
+        try {
+            $this->save($config, $lb, "Frontend '$name' deleted");
+        } catch (InvalidArgumentException $e) {
+            $this->flash('error', $e->getMessage());
         }
 
         $this->redirect('/loadbalancer');
@@ -217,7 +194,7 @@ class LoadBalancerController extends BaseController
     public function newBackend(array $params = []): void
     {
         $data = [
-            'backend' => null,
+            'backend' => ['mode' => $this->configService->getWorkingConfig()->get('loadbalancer.defaults.mode', 'http')],
             'isNew' => true,
         ];
 
@@ -246,50 +223,25 @@ class LoadBalancerController extends BaseController
 
     public function saveBackend(array $params = []): void
     {
-        $name = trim($this->post('name', ''));
-        $isNew = $this->post('is_new') === '1';
+        $this->saveProxy('backend', $params);
+    }
 
-        $errors = $this->validateBackendInput($name, $isNew);
-        if (!empty($errors)) {
-            $this->flash('error', implode('. ', $errors));
-            $this->redirect($isNew ? '/loadbalancer/backend/new' : '/loadbalancer/backend/' . urlencode($name));
-            return;
+    private function backendInput(array $existing): array
+    {
+        $backend = [
+            'mode' => $this->post('mode', 'http'),
+            'balance' => $this->post('balance', 'roundrobin'),
+            'health_check' => $this->checked('health_check'),
+            'servers' => $this->parseServersInput(),
+        ] + array_intersect_key($existing, array_flip(['timeout_connect', 'timeout_server', 'check_interval', 'retries']));
+        if ($backend['health_check'] && $backend['mode'] === 'http') {
+            $backend['health_check_path'] = $this->post('health_check_path', 'GET /');
         }
-
-        $config = $this->configService->getWorkingConfig();
-        $lb = $config->get('loadbalancer', []);
-
-        $servers = $this->parseServersInput();
-
-        $backendConfig = [
-            'mode' => in_array($this->post('mode'), ['http', 'tcp'], true)
-                ? $this->post('mode') : 'http',
-            'balance' => $this->sanitizeBalance($this->post('balance', 'roundrobin')),
-            'health_check' => $this->post('health_check') === '1',
-            'health_check_path' => trim($this->post('health_check_path', 'GET /')),
-            'cookie' => trim($this->post('cookie', '')),
-            'servers' => $servers,
-        ];
-
-        if (empty($backendConfig['cookie'])) {
-            unset($backendConfig['cookie']);
+        $cookie = $this->post('cookie', '');
+        if ($cookie !== '') {
+            $backend['cookie'] = $cookie;
         }
-        if (!$backendConfig['health_check']) {
-            unset($backendConfig['health_check_path']);
-        }
-
-        $lb['backends'][$name] = $backendConfig;
-        $config->set('loadbalancer', $lb);
-
-        if ($this->configService->saveWorkingConfig($config)) {
-            $this->flash('success', $isNew
-                ? "Backend '{$name}' created"
-                : "Backend '{$name}' updated");
-        } else {
-            $this->flash('error', 'Failed to save configuration');
-        }
-
-        $this->redirect('/loadbalancer/backend/' . urlencode($name));
+        return $backend;
     }
 
     public function deleteBackend(array $params = []): void
@@ -305,20 +257,18 @@ class LoadBalancerController extends BaseController
         }
 
         foreach ($lb['frontends'] ?? [] as $feName => $fe) {
-            if (($fe['backend'] ?? '') === $name) {
-                $this->flash('error', "Cannot delete backend '{$name}': it is the default backend for frontend '{$feName}'.");
+            if (($fe['backend'] ?? '') === $name || in_array($name, array_column($fe['use_backend'] ?? [], 'backend'), true)) {
+                $this->flash('error', "Cannot delete backend '{$name}': it is used by frontend '{$feName}'.");
                 $this->redirect('/loadbalancer/backend/' . urlencode($name));
                 return;
             }
         }
 
         unset($lb['backends'][$name]);
-        $config->set('loadbalancer', $lb);
-
-        if ($this->configService->saveWorkingConfig($config)) {
-            $this->flash('success', "Backend '{$name}' deleted");
-        } else {
-            $this->flash('error', 'Failed to save configuration');
+        try {
+            $this->save($config, $lb, "Backend '$name' deleted");
+        } catch (InvalidArgumentException $e) {
+            $this->flash('error', $e->getMessage());
         }
 
         $this->redirect('/loadbalancer');
@@ -346,55 +296,61 @@ class LoadBalancerController extends BaseController
 
     // ── Validation Helpers ────────────────────────────────────────────
 
-    private function validateFrontendInput(string $name, bool $isNew): array
+    private function saveProxy(string $type, array $params): void
     {
-        $errors = [];
-
-        if (empty($name)) {
-            $errors[] = 'Frontend name is required';
-        } elseif (!preg_match('/^[a-z][a-z0-9_-]*$/i', $name)) {
-            $errors[] = 'Frontend name must start with a letter and contain only letters, numbers, underscores, and hyphens';
-        } elseif (strlen($name) > 32) {
-            $errors[] = 'Frontend name must be 32 characters or less';
-        }
-
-        if ($isNew && !empty($name)) {
-            $config = $this->configService->getWorkingConfig();
-            $frontends = $config->get('loadbalancer.frontends', []);
-            if (isset($frontends[$name])) {
-                $errors[] = "A frontend named '{$name}' already exists";
+        $config = $this->configService->getWorkingConfig();
+        $lb = $config->get('loadbalancer', []);
+        $key = $type . 's';
+        $isNew = !isset($params['name']);
+        $url = "/loadbalancer/$type/" . urlencode($params['name'] ?? 'new');
+        try {
+            $name = $this->post('name');
+            if (!is_string($name) || !preg_match('/\A[a-zA-Z][a-zA-Z0-9_-]{0,31}\z/', $name)) {
+                throw new InvalidArgumentException("Invalid $type name");
             }
+            if ($isNew && isset($lb[$key][$name])) {
+                throw new InvalidArgumentException("A $type with that name already exists");
+            }
+            if (!$isNew && ($name !== $params['name'] || !isset($lb[$key][$name]))) {
+                throw new InvalidArgumentException("Unknown $type");
+            }
+            $existing = $lb[$key][$name] ?? [];
+            $lb[$key][$name] = $type === 'frontend'
+                ? $this->frontendInput($existing)
+                : $this->backendInput($existing);
+            $this->save($config, $lb, ucfirst($type) . " '$name' saved");
+            $url = "/loadbalancer/$type/" . urlencode($name);
+        } catch (InvalidArgumentException $e) {
+            $this->flash('error', $e->getMessage());
         }
-
-        $bind = trim($this->post('bind', ''));
-        if (empty($bind)) {
-            $errors[] = 'Bind address is required (e.g. *:80)';
-        }
-
-        return $errors;
+        $this->redirect($url);
     }
 
-    private function validateBackendInput(string $name, bool $isNew): array
+    private function save(RunningConfig $config, array $lb, string $message): void
     {
-        $errors = [];
-
-        if (empty($name)) {
-            $errors[] = 'Backend name is required';
-        } elseif (!preg_match('/^[a-z][a-z0-9_-]*$/i', $name)) {
-            $errors[] = 'Backend name must start with a letter and contain only letters, numbers, underscores, and hyphens';
-        } elseif (strlen($name) > 32) {
-            $errors[] = 'Backend name must be 32 characters or less';
+        HaproxyConfig::check($lb);
+        $config->set('loadbalancer', $lb);
+        if (!$this->configService->saveWorkingConfig($config)) {
+            throw new InvalidArgumentException($this->configService->getLastError() ?: 'Cannot save configuration');
         }
+        $this->flash('success', $message);
+    }
 
-        if ($isNew && !empty($name)) {
-            $config = $this->configService->getWorkingConfig();
-            $backends = $config->get('loadbalancer.backends', []);
-            if (isset($backends[$name])) {
-                $errors[] = "A backend named '{$name}' already exists";
-            }
+    private function checked(string $field): bool
+    {
+        return match ($this->post($field)) {
+            '1' => true,
+            null, '0' => false,
+            default => throw new InvalidArgumentException("Invalid $field flag"),
+        };
+    }
+
+    private function number(mixed $value, string $field): int
+    {
+        if (!is_string($value) || !preg_match('/\A[0-9]{1,9}\z/', $value)) {
+            throw new InvalidArgumentException("Invalid $field");
         }
-
-        return $errors;
+        return (int)$value;
     }
 
     private function parseServersInput(): array
@@ -404,52 +360,30 @@ class LoadBalancerController extends BaseController
         $weights = $this->post('server_weight', []);
         $names = $this->post('server_name', []);
         $backups = $this->post('server_backup', []);
-
-        if (!is_array($addresses)) {
-            return [];
+        if (!is_array($addresses) || !is_array($ports) || !is_array($weights) || !is_array($names)
+            || !is_array($backups) || array_diff_key($backups, $addresses)
+            || array_keys($addresses) !== array_keys($ports) || array_keys($addresses) !== array_keys($weights)
+            || array_keys($addresses) !== array_keys($names)) {
+            throw new InvalidArgumentException('Incomplete server rows');
         }
 
         $servers = [];
         foreach ($addresses as $i => $address) {
-            $address = trim($address);
-            if (empty($address)) {
-                continue;
+            if (!is_int($i) || $i < 0 || (array_key_exists($i, $backups) && $backups[$i] !== '1')) {
+                throw new InvalidArgumentException('Invalid server row or backup selection');
             }
-
             $server = [
                 'address' => $address,
-                'port' => max(1, min(65535, (int)($ports[$i] ?? 80))),
-                'weight' => max(0, min(256, (int)($weights[$i] ?? 1))),
+                'port' => $this->number($ports[$i], 'server port'),
+                'weight' => $this->number($weights[$i], 'server weight'),
+                'backup' => isset($backups[$i]),
             ];
-
-            $serverName = trim($names[$i] ?? '');
-            if (!empty($serverName)) {
-                $server['name'] = $serverName;
+            if ($names[$i] !== '') {
+                $server['name'] = $names[$i];
             }
-
-            if (!empty($backups[$i])) {
-                $server['backup'] = true;
-            }
-
             $servers[] = $server;
         }
-
         return $servers;
-    }
-
-    private function sanitizeTimeout(string $value): string
-    {
-        $value = trim($value);
-        if (preg_match('/^\d+[smhd]?$/', $value)) {
-            return $value;
-        }
-        return '30s';
-    }
-
-    private function sanitizeBalance(string $value): string
-    {
-        $allowed = ['roundrobin', 'leastconn', 'source', 'first', 'uri', 'url_param', 'hdr', 'random'];
-        return in_array($value, $allowed, true) ? $value : 'roundrobin';
     }
 
     private function getServerCertificates(): array

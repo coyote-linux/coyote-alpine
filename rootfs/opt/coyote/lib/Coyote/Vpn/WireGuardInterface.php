@@ -145,51 +145,11 @@ class WireGuardInterface
 
     public function validate(): array
     {
-        $errors = [];
-
-        if ($this->name === '') {
-            $errors[] = 'Interface name is required';
-        } elseif (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]{0,14}$/', $this->name)) {
-            $errors[] = 'Interface name must start with a letter and contain only letters, numbers, underscores, and hyphens';
+        try {
+            VpnValidator::validate(['wireguard' => ['interfaces' => [$this->name => $this->config]]]);
+            return [];
+        } catch (\InvalidArgumentException $e) {
+            return [$e->getMessage()];
         }
-
-        if (trim((string)$this->config['address']) === '') {
-            $errors[] = 'Address is required';
-        }
-
-        $port = (int)$this->config['listen_port'];
-        if ($port < 1 || $port > 65535) {
-            $errors[] = 'Listen port must be between 1 and 65535';
-        }
-
-        if ((bool)$this->config['enabled']) {
-            if (trim((string)$this->config['private_key']) === '') {
-                $errors[] = 'Private key is required';
-            }
-
-            if (trim((string)$this->config['public_key']) === '') {
-                $errors[] = 'Public key is required';
-            }
-        }
-
-        $mtu = (int)$this->config['mtu'];
-        if ($mtu < 0 || $mtu > 9000) {
-            $errors[] = 'MTU must be between 0 and 9000';
-        }
-
-        $peers = is_array($this->config['peers']) ? $this->config['peers'] : [];
-        foreach ($peers as $index => $peer) {
-            if (!is_array($peer)) {
-                $errors[] = 'Peer at index ' . $index . ' is invalid';
-                continue;
-            }
-
-            $peerErrors = WireGuardPeer::fromArray($peer)->validate();
-            foreach ($peerErrors as $peerError) {
-                $errors[] = 'Peer ' . ((string)($peer['name'] ?? $index)) . ': ' . $peerError;
-            }
-        }
-
-        return $errors;
     }
 }

@@ -52,8 +52,8 @@ $page = 'loadbalancer';
 
             <div class="form-group">
                 <label for="default_backend">Default Backend</label>
-                <select id="default_backend" name="default_backend">
-                    <option value="">— None —</option>
+                <select id="default_backend" name="default_backend" required>
+                    <option value="">— Select a backend —</option>
                     <?php foreach ($backendNames as $beName): ?>
                     <option value="<?= htmlspecialchars($beName) ?>" <?= $beName === $defaultBackend ? 'selected' : '' ?>>
                         <?= htmlspecialchars($beName) ?>
@@ -67,10 +67,8 @@ $page = 'loadbalancer';
                 <label for="ssl_cert">SSL Certificate (optional)</label>
                 <select id="ssl_cert" name="ssl_cert">
                     <option value="">— None —</option>
-                    <?php if (str_starts_with($sslCert, '/')): ?>
-                    <option value="<?= htmlspecialchars($sslCert) ?>" selected>
-                        <?= htmlspecialchars($sslCert) ?>
-                    </option>
+                    <?php if ($sslCert !== '' && !in_array($sslCert, array_column($serverCerts ?? [], 'id'), true)): ?>
+                    <option value="<?= htmlspecialchars($sslCert) ?>" selected>Unavailable certificate (select a replacement)</option>
                     <?php endif; ?>
                     <?php foreach ($serverCerts ?? [] as $cert): ?>
                     <option value="<?= htmlspecialchars($cert['id']) ?>" <?= ($sslCert ?? '') === ($cert['id'] ?? '') ? 'selected' : '' ?>>
@@ -79,7 +77,7 @@ $page = 'loadbalancer';
                     </option>
                     <?php endforeach; ?>
                 </select>
-                <small class="text-muted">Select a server certificate for SSL termination. Upload certificates in the Certificates section.</small>
+                <small class="text-muted">TLS uses the bind address and port above. Upload a server certificate and matching private key in Certificates.</small>
             </div>
 
             <div class="form-group-inline">
@@ -91,7 +89,7 @@ $page = 'loadbalancer';
 
             <div class="form-group">
                 <label for="maxconn">Max Connections (optional)</label>
-                <input type="number" id="maxconn" name="maxconn" min="0"
+                <input type="number" id="maxconn" name="maxconn" min="0" max="1000000"
                        placeholder="Leave empty for unlimited" value="<?= htmlspecialchars((string)$maxconn) ?>">
             </div>
 

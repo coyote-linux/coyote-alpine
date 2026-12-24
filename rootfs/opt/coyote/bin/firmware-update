@@ -1,182 +1,102 @@
 #!/usr/bin/env php
 <?php
-/**
- * firmware-update - Upload and stage new firmware for installation
- */
 
-require_once '/opt/coyote/lib/autoload.php';
+use Coyote\System\FirmwareManager;
 
-/**
- * Display usage information
- */
+require_once __DIR__ . '/../lib/autoload.php';
+
 function showUsage(): void
 {
-    echo "Coyote Linux Firmware Update Utility\n";
-    echo "\n";
-    echo "Usage: firmware-update <command> [options]\n";
-    echo "\n";
-    echo "Commands:\n";
-    echo "  status               Show current firmware status\n";
-    echo "  upload <file>        Upload and stage new firmware\n";
-    echo "  rollback             Rollback to previous firmware\n";
-    echo "  verify               Verify current firmware integrity\n";
-    echo "\n";
+    echo <<<'USAGE'
+Coyote Linux Firmware Update Utility
+
+Usage: firmware-update <command> [options]
+
+  status                              Check installed and staged firmware
+  verify [current|previous|staged]     Verify signatures and SHA-256 checksums
+  upload <archive.tar.gz>             Stage with adjacent .sha256 and .sig files
+  apply --reboot                      Verify the staged release and reboot now
+  clear                               Discard the staged update
+  rollback                            Show boot menu recovery instructions
+
+USAGE;
 }
 
-/**
- * Show firmware status
- */
-function showStatus(): void
+function verifySlot(FirmwareManager $manager, string $slot): bool
 {
-    $firmwareDir = '/mnt/boot/firmware';
-
-    echo "Firmware Status\n";
-    echo "===============\n\n";
-
-    $files = [
-        'current.squashfs' => 'Current firmware',
-        'backup.squashfs' => 'Backup firmware',
-        'new.squashfs' => 'Staged firmware (pending)',
-    ];
-
-    foreach ($files as $file => $label) {
-        $path = "{$firmwareDir}/{$file}";
-        if (file_exists($path)) {
-            $size = round(filesize($path) / 1024 / 1024, 1);
-            $mtime = date('Y-m-d H:i:s', filemtime($path));
-            echo "{$label}:\n";
-            echo "  Size: {$size} MB\n";
-            echo "  Modified: {$mtime}\n";
-
-            // Check hash
-            $hashFile = "{$path}.sha256";
-            if (file_exists($hashFile)) {
-                echo "  Hash: verified\n";
-            }
-            echo "\n";
-        } else {
-            echo "{$label}: not present\n\n";
-        }
-    }
-}
-
-/**
- * Upload new firmware
- */
-function uploadFirmware(string $file): bool
-{
-    if (!file_exists($file)) {
-        echo "Error: File not found: {$file}\n";
+    $result = $manager->verifyFirmware($slot);
+    if (!$result['success']) {
+        fwrite(STDERR, ucfirst($slot) . ' firmware verification failed: ' . $result['error'] . "\n");
         return false;
     }
-
-    $firmwareDir = '/mnt/boot/firmware';
-    $newFirmware = "{$firmwareDir}/new.squashfs";
-
-    echo "Uploading firmware: {$file}\n";
-
-    // Verify it's a valid squashfs
-    exec("file " . escapeshellarg($file), $output, $returnCode);
-    if (strpos(implode('', $output), 'Squashfs') === false) {
-        echo "Error: File does not appear to be a valid squashfs image\n";
-        return false;
-    }
-
-    // Remount boot partition read-write
-    exec("mount -o remount,rw /mnt/boot", $output, $returnCode);
-    if ($returnCode !== 0) {
-        echo "Error: Cannot remount boot partition read-write\n";
-        return false;
-    }
-
-    // Copy firmware
-    if (!copy($file, $newFirmware)) {
-        echo "Error: Failed to copy firmware\n";
-        exec("mount -o remount,ro /mnt/boot");
-        return false;
-    }
-
-    // Generate hash
-    $hash = hash_file('sha256', $newFirmware);
-    file_put_contents("{$newFirmware}.sha256", "{$hash}  new.squashfs\n");
-
-    // Remount read-only
-    exec("mount -o remount,ro /mnt/boot");
-
-    echo "Firmware staged successfully.\n";
-    echo "The new firmware will be activated on next reboot.\n";
-
+    echo ucfirst($slot) . " firmware signatures and SHA-256 checksums verified.\n";
     return true;
 }
 
-/**
- * Rollback to previous firmware
- */
-function rollbackFirmware(): bool
-{
-    $firmwareDir = '/mnt/boot/firmware';
-    $current = "{$firmwareDir}/current.squashfs";
-    $backup = "{$firmwareDir}/backup.squashfs";
-
-    if (!file_exists($backup)) {
-        echo "Error: No backup firmware available\n";
-        return false;
-    }
-
-    // Remount read-write
-    exec("mount -o remount,rw /mnt/boot", $output, $returnCode);
-    if ($returnCode !== 0) {
-        echo "Error: Cannot remount boot partition\n";
-        return false;
-    }
-
-    // Swap firmware
-    $temp = "{$firmwareDir}/temp.squashfs";
-    rename($current, $temp);
-    rename($backup, $current);
-    rename($temp, $backup);
-
-    // Remount read-only
-    exec("mount -o remount,ro /mnt/boot");
-
-    echo "Firmware rollback staged.\n";
-    echo "Reboot to activate the previous firmware.\n";
-
-    return true;
-}
-
-// Main
-$args = array_slice($argv, 1);
-
-if (empty($args)) {
-    showUsage();
-    exit(0);
-}
-
-$command = $args[0];
-
+$manager = new FirmwareManager();
+$command = $argv[1] ?? 'help';
 switch ($command) {
-    case 'status':
-        showStatus();
+    case 'help':
+    case '--help':
+        showUsage();
         break;
-
-    case 'upload':
-        if (!isset($args[1])) {
-            echo "Error: Please specify firmware file\n";
+    case 'status':
+        echo 'Running version: ' . $manager->getCurrentVersion() . "\n";
+        $ok = verifySlot($manager, 'current');
+        if ($manager->hasPreviousFirmware()) {
+            $ok = verifySlot($manager, 'previous') && $ok;
+        } else {
+            echo "Previous firmware: not present\n";
+        }
+        $staged = $manager->getStagedUpdate();
+        if ($staged !== null) {
+            printf("Staged archive: %s (%.1f MiB)\n", $staged['filename'], $staged['size'] / 1048576);
+            $ok = verifySlot($manager, 'staged') && $ok;
+        } else {
+            echo "Staged firmware: none\n";
+        }
+        exit($ok ? 0 : 1);
+    case 'verify':
+        if ($argc > 3) {
+            showUsage();
             exit(1);
         }
-        exit(uploadFirmware($args[1]) ? 0 : 1);
-
-    case 'rollback':
-        exit(rollbackFirmware() ? 0 : 1);
-
-    case 'verify':
-        // TODO: Implement firmware verification
-        echo "Firmware verification not yet implemented.\n";
+        exit(verifySlot($manager, $argv[2] ?? 'current') ? 0 : 1);
+    case 'upload':
+        if ($argc !== 3) {
+            showUsage();
+            exit(1);
+        }
+        $result = $manager->stageLocalUpdate($argv[2]);
+        if (!$result['success']) {
+            fwrite(STDERR, 'Cannot stage firmware: ' . $result['error'] . "\n");
+            exit(1);
+        }
+        echo "Firmware verified and staged. Run firmware-update apply --reboot to install it.\n";
         break;
-
+    case 'apply':
+        if ($argc !== 3 || $argv[2] !== '--reboot') {
+            fwrite(STDERR, "Use firmware-update apply --reboot to confirm an immediate reboot.\n");
+            exit(1);
+        }
+        $result = $manager->applyUpdate();
+        if (!$result['success']) {
+            fwrite(STDERR, 'Cannot apply firmware: ' . $result['error'] . "\n");
+            exit(1);
+        }
+        echo "Firmware verified. Reboot requested.\n";
+        break;
+    case 'clear':
+        if ($argc !== 2 || !$manager->clearStaged()) {
+            fwrite(STDERR, "Cannot clear staged firmware.\n");
+            exit(1);
+        }
+        echo "Staged firmware cleared.\n";
+        break;
+    case 'rollback':
+        fwrite(STDERR, "CLI rollback is disabled. Reboot and select Previous Version in the boot menu to start the previous complete release.\n");
+        exit(1);
     default:
-        echo "Unknown command: {$command}\n";
         showUsage();
         exit(1);
 }

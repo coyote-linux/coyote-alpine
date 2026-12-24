@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+description="Start configured Coyote network services"
+
+depend() {
+    need coyote-config coyote-firewall
+    before coyote-webadmin
+}
+
+start() {
+    ebegin "Starting configured Coyote services"
+    /opt/coyote/bin/start-services
+    eend $?
+}

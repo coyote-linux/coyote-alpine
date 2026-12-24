@@ -4,8 +4,8 @@
 # Inform the DHCP server of our hostname
 hostname
 
-# Use the same DUID + IAID as set in DHCPv6 for DHCPv4 ClientID
-duid
+# Use the interface MAC for a stable DHCPv4 identity across RAM boots
+clientid
 
 # Persist interface configuration when dhcpcd exits
 persistent

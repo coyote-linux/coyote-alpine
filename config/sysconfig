@@ -6,10 +6,16 @@
 # Configuration Partition Structure:
 # ----------------------------------
 # /mnt/config/
-# ├── system.json           # Main system configuration
-# ├── webadmin-users.json   # Web admin user credentials
-# └── backups/              # Configuration backups
-#     └── *.json
+# ├── system.json           # Saved settings including WebAdmin and root password hashes
+# ├── backups/              # Saved configuration copies containing secrets
+# ├── certificates/         # Certificate store and OpenVPN PKI if configured
+# ├── ssl/server.pem        # Active WebAdmin certificate and private key
+# ├── dropbear/             # SSH host keys and optional authorized_keys
+# ├── root/.ssh/            # Root SSH access
+# ├── dhcp/dnsmasq.leases   # Persistent lease copy when available
+# └── firmware-staging/     # Signed updates awaiting activation
 #
 # The configuration partition is mounted read-only during normal
-# operation and only briefly mounted read-write when saving changes.
+# operation and briefly remounted read-write for persistent changes.
+# The running configuration and shared draft are separate files in RAM
+# under /tmp/running-config and /tmp/working-config. See docs/administration.md.

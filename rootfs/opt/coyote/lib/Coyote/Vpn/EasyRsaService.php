@@ -2,6 +2,8 @@
 
 namespace Coyote\Vpn;
 
+use Coyote\System\PrivilegedExecutor;
+
 class EasyRsaService
 {
     public const EASYRSA_BIN = '/usr/share/easy-rsa/easyrsa';
@@ -26,8 +28,7 @@ class EasyRsaService
         $remountedReadOnly = false;
 
         try {
-            $parentDir = dirname(self::PKI_DIR);
-            if (!is_dir($parentDir) && !mkdir($parentDir, 0755, true)) {
+            if (!(new PrivilegedExecutor())->initCertStore()['success']) {
                 return false;
             }
 
@@ -166,7 +167,11 @@ class EasyRsaService
 
     private function runEasyRsa(array $arguments, bool $noPass = false, ?string $requestCn = null): bool
     {
-        $commandPrefix = posix_getuid() === 0 ? '' : 'doas ';
+        // PKI files belong to lighttpd. Never run Easy-RSA (which can source vars files) as root.
+        if (in_array($arguments[0], ['build-server-full', 'build-client-full', 'revoke'], true)
+            && !preg_match('/\A[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}\z/', $arguments[1] ?? '')) {
+            return false;
+        }
         $commandParts = [
             escapeshellarg(self::EASYRSA_BIN),
             escapeshellarg('--batch'),
@@ -182,7 +187,7 @@ class EasyRsaService
         }
 
         $escapedArguments = array_map(static fn(string $arg): string => escapeshellarg($arg), $arguments);
-        $command = $commandPrefix . implode(' ', array_merge($commandParts, $escapedArguments)) . ' 2>&1';
+        $command = implode(' ', array_merge($commandParts, $escapedArguments)) . ' 2>&1';
 
         exec($command, $output, $returnCode);
 
@@ -191,10 +196,8 @@ class EasyRsaService
 
     private function remountConfig(bool $writable): bool
     {
-        $mode = $writable ? 'rw' : 'ro';
-        $command = posix_getuid() === 0 ? 'mount' : 'doas mount';
-        exec("{$command} -o remount,{$mode} " . escapeshellarg('/mnt/config') . ' 2>&1', $output, $returnCode);
-        return $returnCode === 0;
+        $executor = new PrivilegedExecutor();
+        return ($writable ? $executor->mountConfigRw() : $executor->mountConfigRo())['success'];
     }
 
     private function readFile(?string $path): ?string
@@ -237,7 +240,7 @@ class EasyRsaService
                 continue;
             }
 
-            $purposeResult = openssl_x509_checkpurpose($certificateContent, $purpose);
+            $purposeResult = openssl_x509_checkpurpose($certificateContent, $purpose, [self::PKI_DIR . '/ca.crt']);
             if ($purposeResult !== true && $purposeResult !== 1) {
                 continue;
             }

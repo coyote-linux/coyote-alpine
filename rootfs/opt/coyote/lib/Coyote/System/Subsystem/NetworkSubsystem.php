@@ -2,6 +2,9 @@
 
 namespace Coyote\System\Subsystem;
 
+use Coyote\Config\ConfigLoader;
+use Coyote\Config\ConfigWriter;
+use Coyote\System\ConfigLock;
 use Coyote\System\PrivilegedExecutor;
 
 /**
@@ -22,6 +25,8 @@ use Coyote\System\PrivilegedExecutor;
  */
 class NetworkSubsystem extends AbstractSubsystem
 {
+    private const LINK_AND_ROUTE_KEYS = ['network.interfaces', 'network.routes'];
+
     public function getName(): string
     {
         return 'network';
@@ -35,31 +40,138 @@ class NetworkSubsystem extends AbstractSubsystem
 
     public function getConfigKeys(): array
     {
-        return [
-            'network.interfaces',
-            'network.routes',
-        ];
+        return [...self::LINK_AND_ROUTE_KEYS, 'system.nameservers', 'network.dns'];
     }
 
     public function hasChanges(array $working, array $running): bool
     {
-        return $this->valuesChanged($working, $running, $this->getConfigKeys());
+        if ($this->valuesChanged($working, $running, self::LINK_AND_ROUTE_KEYS)) {
+            return true;
+        }
+        // Only switching DNS ownership changes the client's startup flags.
+        if ($this->hasStaticDns($working) !== $this->hasStaticDns($running)) {
+            foreach ($working['network']['interfaces'] ?? [] as $interface) {
+                if (($interface['enabled'] ?? true) && ($interface['type'] ?? '') === 'dhcp') {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
-    public function apply(array $config): array
+    /** Both route editors use the same address, gateway, device and metric semantics. */
+    public static function parseRoute(string $destination, string $gateway, string $device, string $metric): array
+    {
+        if ($destination !== 'default' && !self::validCidr($destination)) {
+            throw new \InvalidArgumentException('Enter default or an IPv4 or IPv6 destination in CIDR notation.');
+        }
+        if ($gateway === '' && $device === '') {
+            throw new \InvalidArgumentException('Specify a gateway or a device for an on-link route.');
+        }
+        if ($gateway !== '' && !filter_var($gateway, FILTER_VALIDATE_IP)) {
+            throw new \InvalidArgumentException('Enter a valid gateway IP address.');
+        }
+        $ipv6 = str_contains($destination === 'default' ? $gateway : $destination, ':');
+        if ($gateway !== '' && $ipv6 !== str_contains($gateway, ':')) {
+            throw new \InvalidArgumentException('Destination and gateway must use the same address family.');
+        }
+        if ($device !== '' && !preg_match('/\A[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}\z/', $device)) {
+            throw new \InvalidArgumentException('Invalid route device.');
+        }
+        if ($metric !== '' && (!preg_match('/\A[0-9]{1,10}\z/', $metric) || (int)$metric > 4294967295)) {
+            throw new \InvalidArgumentException('Metric must be a whole number from 0 to 4294967295.');
+        }
+
+        $route = ['destination' => $destination, 'family' => $ipv6 ? 'ipv6' : 'ipv4'];
+        if ($gateway !== '') {
+            $route['gateway'] = $gateway;
+        }
+        if ($device !== '') {
+            $route['interface'] = $device;
+        }
+        if ($metric !== '') {
+            $route['metric'] = (int)$metric;
+        }
+        return $route;
+    }
+
+    public static function validCidr(string $value): bool
+    {
+        return preg_match('~\A([^/]+)/(0|[1-9][0-9]{0,2})\z~', $value, $parts)
+            && filter_var($parts[1], FILTER_VALIDATE_IP)
+            && (int)$parts[2] <= (str_contains($parts[1], ':') ? 128 : 32);
+    }
+
+    private function linkExists(string $name): bool
+    {
+        // The helper may have created or removed the link since our last check.
+        clearstatcache(true, "/sys/class/net/{$name}");
+        return is_dir("/sys/class/net/{$name}");
+    }
+
+    public function apply(array $config, array $previous = []): array
     {
         $errors = [];
         $priv = $this->getPrivilegedExecutor();
         $interfaces = $this->getNestedValue($config, 'network.interfaces', []);
         $routes = $this->getNestedValue($config, 'network.routes', []);
         $hasStaticDns = $this->hasStaticDns($config);
+        $dnsModeChanged = $hasStaticDns !== $this->hasStaticDns($previous);
+
+        // There is no bridge target in the beta schema. Reject the entire
+        // candidate before touching addresses or routes, including during boot.
+        foreach ($interfaces as $interface) {
+            if (($interface['type'] ?? '') === 'bridge') {
+                $message = 'Bridge membership is unavailable in this release. Choose another interface type.';
+                return $this->failure($message, [$message]);
+            }
+        }
+
+        // A DNS ownership change alone only needs new dhcpcd flags. Do
+        // not touch forwarding, re-render routes or flush management links.
+        if ($dnsModeChanged && !$this->valuesChanged($config, $previous, self::LINK_AND_ROUTE_KEYS)) {
+            foreach ($interfaces as $interface) {
+                if (($interface['enabled'] ?? true) && $interface['type'] === 'dhcp') {
+                    $this->restartDhcp($priv, $interface, $hasStaticDns, $errors);
+                }
+            }
+            return $errors ? $this->failure('DHCP client reconfiguration failed', $errors)
+                : $this->success('DHCP client DNS settings updated');
+        }
 
         // Configure loopback first
         $this->configureLoopback($priv, $errors);
 
-        // Configure each interface
-        foreach ($interfaces as $ifaceConfig) {
-            $this->configureInterface($priv, $ifaceConfig, $hasStaticDns, $errors);
+        // Remove precisely the old routes before changing any addresses.
+        // The same operation runs with the two snapshots reversed on rollback.
+        foreach ($previous['network']['routes'] ?? [] as $old) {
+            if (!in_array($old, $routes, true)) {
+                $this->configureRoute($priv, $old, $errors, true);
+            }
+        }
+
+        $before = array_column($previous['network']['interfaces'] ?? [], null, 'name');
+        $after = array_column($interfaces, null, 'name');
+        foreach ($before as $name => $old) {
+            $next = $after[$name] ?? ['name' => $name, 'type' => 'disabled'];
+            $keep = ($next['enabled'] ?? true) && $next['type'] === 'static' ? ($next['vlans'] ?? []) : [];
+            foreach (array_diff($old['vlans'] ?? [], $keep) as $id) {
+                $vlan = "{$name}.{$id}";
+                if ($this->linkExists($vlan)) {
+                    $this->changeLink($priv, $errors, 'link', 'del', 'dev', $vlan, 'type', 'vlan');
+                }
+            }
+            if (!isset($after[$name]) && $this->linkExists($name)) {
+                $this->configureInterface($priv, $next, $hasStaticDns, $errors);
+            }
+        }
+        foreach ($after as $name => $ifaceConfig) {
+            // Do not tear down the management interface for an unrelated edit.
+            if (($before[$name] ?? null) !== $ifaceConfig) {
+                $this->configureInterface($priv, $ifaceConfig, $hasStaticDns, $errors);
+            } elseif ($dnsModeChanged && ($ifaceConfig['enabled'] ?? true) && $ifaceConfig['type'] === 'dhcp') {
+                $this->restartDhcp($priv, $ifaceConfig, $hasStaticDns, $errors);
+            }
         }
 
         // Configure additional routes
@@ -68,14 +180,27 @@ class NetworkSubsystem extends AbstractSubsystem
         }
 
         // Enable IP forwarding
-        $priv->sysctl('-w', 'net.ipv4.ip_forward=1');
-        $priv->sysctl('-w', 'net.ipv6.conf.all.forwarding=1');
+        foreach (['net.ipv4.ip_forward=1', 'net.ipv6.conf.all.forwarding=1'] as $setting) {
+            $result = $priv->sysctl('-w', $setting);
+            if (!$result['success']) {
+                $errors[] = "Failed to set {$setting}: " . $result['output'];
+            }
+        }
 
         if (!empty($errors)) {
             return $this->failure('Network configuration had errors', $errors);
         }
 
         return $this->success('Network configuration applied');
+    }
+
+    /** Required link changes must fail Apply so that the watchdog can restore the old state. */
+    private function changeLink(PrivilegedExecutor $priv, array &$errors, string ...$args): void
+    {
+        $result = $priv->ip(...$args);
+        if (!$result['success']) {
+            $errors[] = 'Failed to apply ip ' . implode(' ', $args) . ': ' . $result['output'];
+        }
     }
 
     /**
@@ -95,7 +220,7 @@ class NetworkSubsystem extends AbstractSubsystem
             $errors[] = 'Failed to configure loopback: ' . $result['output'];
         }
 
-        $priv->ip('link', 'set', 'lo', 'up');
+        $this->changeLink($priv, $errors, 'link', 'set', 'lo', 'up');
     }
 
     /**
@@ -114,37 +239,34 @@ class NetworkSubsystem extends AbstractSubsystem
         }
 
         // Check if interface exists
-        if (!file_exists("/sys/class/net/{$name}")) {
+        if (!$this->linkExists($name)) {
             $errors[] = "Interface {$name} not found";
             return;
         }
 
-        // Handle disabled or not enabled interfaces
-        if ($type === 'disabled' || !$enabled) {
-            $this->stopDhcp($priv, $name);
-            $this->stopPppoe($priv, $name);
-            $priv->ip('addr', 'flush', 'dev', $name);
-            $priv->ip('link', 'set', $name, 'down');
-            return;
-        }
-
-        // Stop any running clients first
         $this->stopDhcp($priv, $name);
         $this->stopPppoe($priv, $name);
+        $this->changeLink($priv, $errors, 'link', 'set', $name, 'mtu', (string)$mtu);
 
-        // Set MTU
-        if ($mtu && $mtu != 1500) {
-            $priv->ip('link', 'set', $name, 'mtu', (string)$mtu);
+        // Keep the factory address across overrides in this boot, including a
+        // rollback performed by the watchdog under a different user.
+        $file = ConfigLock::runningDir() . '/mac-' . $name . '.json';
+        if ($macOverride || is_file($file)) {
+            $current = trim((string)file_get_contents("/sys/class/net/{$name}/address"));
+            if (!is_file($file)) {
+                (new ConfigWriter())->write($file, ['original' => $current]);
+            }
+            $target = $macOverride ?: (new ConfigLoader())->load($file)['original'];
+            if ($target !== $current) {
+                $this->changeLink($priv, $errors, 'link', 'set', $name, 'down');
+                $this->changeLink($priv, $errors, 'link', 'set', $name, 'address', $target);
+            }
         }
 
-        // Set MAC address override if specified
-        if (!empty($macOverride)) {
-            // Interface must be down to change MAC
-            $priv->ip('link', 'set', $name, 'down');
-            $result = $priv->ip('link', 'set', $name, 'address', $macOverride);
-            if (!$result['success']) {
-                $errors[] = "Failed to set MAC address on {$name}: " . $result['output'];
-            }
+        if ($type === 'disabled' || !$enabled) {
+            $this->changeLink($priv, $errors, 'addr', 'flush', 'dev', $name);
+            $this->changeLink($priv, $errors, 'link', 'set', $name, 'down');
+            return;
         }
 
         // Handle by type
@@ -159,10 +281,6 @@ class NetworkSubsystem extends AbstractSubsystem
 
             case 'pppoe':
                 $this->configurePppoe($priv, $name, $ifaceConfig, $errors);
-                break;
-
-            case 'bridge':
-                $this->configureBridge($priv, $name, $ifaceConfig, $errors);
                 break;
         }
 
@@ -180,10 +298,10 @@ class NetworkSubsystem extends AbstractSubsystem
         $addresses = $config['addresses'] ?? [];
 
         // Flush existing addresses
-        $priv->ip('addr', 'flush', 'dev', $name);
+        $this->changeLink($priv, $errors, 'addr', 'flush', 'dev', $name);
 
         // Bring interface up
-        $priv->ip('link', 'set', $name, 'up');
+        $this->changeLink($priv, $errors, 'link', 'set', $name, 'up');
 
         // Add all addresses
         foreach ($addresses as $address) {
@@ -202,16 +320,29 @@ class NetworkSubsystem extends AbstractSubsystem
      */
     private function configureDhcp(PrivilegedExecutor $priv, string $name, array $config, bool $hasStaticDns, array &$errors): void
     {
-        $hostname = $config['dhcp_hostname'] ?? '';
-
-        // Stop any existing dhcpcd for this interface
-        $priv->dhcpcd('-x', $name);
-
         // Flush any existing addresses
-        $priv->ip('addr', 'flush', 'dev', $name);
+        $this->changeLink($priv, $errors, 'addr', 'flush', 'dev', $name);
 
         // Bring interface up
-        $priv->ip('link', 'set', $name, 'up');
+        $this->changeLink($priv, $errors, 'link', 'set', $name, 'up');
+
+        $this->startDhcp($priv, $name, $config, $hasStaticDns, $errors);
+    }
+
+    private function restartDhcp(PrivilegedExecutor $priv, array $config, bool $hasStaticDns, array &$errors): void
+    {
+        $name = $config['name'];
+        $stopped = $priv->dhcpcd('-x', $name);
+        if (!$stopped['success'] && !preg_match('/not running|no such process/i', $stopped['output'])) {
+            $errors[] = "Failed to stop DHCP on {$name}: " . $stopped['output'];
+            return;
+        }
+        $this->startDhcp($priv, $name, $config, $hasStaticDns, $errors);
+    }
+
+    private function startDhcp(PrivilegedExecutor $priv, string $name, array $config, bool $hasStaticDns, array &$errors): void
+    {
+        $hostname = $config['dhcp_hostname'] ?? '';
 
         // Build dhcpcd arguments
         // -b = background immediately
@@ -220,12 +351,9 @@ class NetworkSubsystem extends AbstractSubsystem
         $args = ['-b', '-t', '0'];
 
         if ($hasStaticDns) {
+            // -C names the installed hook (20-resolv.conf), not lease options.
             $args[] = '-C';
-            $args[] = 'domain_name_servers';
-            $args[] = '-C';
-            $args[] = 'domain_search';
-            $args[] = '-C';
-            $args[] = 'domain_name';
+            $args[] = 'resolv.conf';
         }
 
         if (!empty($hostname)) {
@@ -256,46 +384,14 @@ class NetworkSubsystem extends AbstractSubsystem
         }
 
         // Bring interface up (PPPoE needs raw access)
-        $priv->ip('addr', 'flush', 'dev', $name);
-        $priv->ip('link', 'set', $name, 'up');
+        $this->changeLink($priv, $errors, 'addr', 'flush', 'dev', $name);
+        $this->changeLink($priv, $errors, 'link', 'set', $name, 'up');
 
-        // Write PPPoE peer configuration via privileged executor
-        $peerConfig = "plugin pppoe.so {$name}\n";
-        $peerConfig .= "user \"{$username}\"\n";
-        $peerConfig .= "password \"{$password}\"\n";
-        $peerConfig .= "persist\n";
-        $peerConfig .= "defaultroute\n";
-        $peerConfig .= "usepeerdns\n";
-        $peerConfig .= "noauth\n";
-        $peerConfig .= "hide-password\n";
-
-        $peerFile = "/etc/ppp/peers/pppoe-{$name}";
-
-        $result = $priv->writeFile($peerFile, $peerConfig);
-        if (!$result['success']) {
-            $errors[] = "Failed to write PPPoE configuration for {$name}: " . $result['output'];
-            return;
-        }
-
-        // Start pppd
-        $result = $priv->pppd('call', "pppoe-{$name}");
-
+        // Only the helper constructs the private peer file and starts pppd.
+        $result = $priv->startPppoe($name, $username, $password);
         if (!$result['success']) {
             $errors[] = "Failed to start PPPoE on {$name}: " . $result['output'];
         }
-    }
-
-    /**
-     * Configure interface for bridging.
-     */
-    private function configureBridge(PrivilegedExecutor $priv, string $name, array $config, array &$errors): void
-    {
-        // For bridge member, just bring the interface up with no address
-        $priv->ip('addr', 'flush', 'dev', $name);
-        $priv->ip('link', 'set', $name, 'up');
-
-        // Note: Actual bridge configuration (brctl addif) would be done
-        // when configuring the bridge interface itself
     }
 
     /**
@@ -310,7 +406,7 @@ class NetworkSubsystem extends AbstractSubsystem
             $vlanName = "{$parentName}.{$vlanId}";
 
             // Check if VLAN interface already exists
-            if (!file_exists("/sys/class/net/{$vlanName}")) {
+            if (!$this->linkExists($vlanName)) {
                 // Create VLAN interface
                 $result = $priv->ip(
                     'link', 'add', 'link', $parentName,
@@ -325,14 +421,14 @@ class NetworkSubsystem extends AbstractSubsystem
             }
 
             // Bring VLAN interface up
-            $priv->ip('link', 'set', $vlanName, 'up');
+            $this->changeLink($priv, $errors, 'link', 'set', $vlanName, 'up');
         }
     }
 
     /**
      * Configure a static route.
      */
-    private function configureRoute(PrivilegedExecutor $priv, array $route, array &$errors): void
+    private function configureRoute(PrivilegedExecutor $priv, array $route, array &$errors, bool $delete = false): void
     {
         $dest = $route['destination'] ?? null;
         $gateway = $route['gateway'] ?? null;
@@ -343,8 +439,9 @@ class NetworkSubsystem extends AbstractSubsystem
             return;
         }
 
-        // Detect IPv6 by checking for colons in destination or gateway
-        $isIpv6 = (strpos($dest, ':') !== false) || (strpos($gateway ?? '', ':') !== false);
+        // A device-only default has neither a prefix nor a gateway to inspect.
+        $isIpv6 = str_contains($dest, ':') || str_contains($gateway ?? '', ':')
+            || ($dest === 'default' && !$gateway && ($route['family'] ?? '') === 'ipv6');
 
         // Build ip command arguments
         $ipArgs = [];
@@ -354,19 +451,9 @@ class NetworkSubsystem extends AbstractSubsystem
             $ipArgs[] = '-6';
         }
 
-        // Handle default route specially
-        if ($dest === 'default') {
-            // Remove existing default route first
-            $priv->ip(...array_merge($ipArgs, ['route', 'del', 'default']));
-
-            $ipArgs[] = 'route';
-            $ipArgs[] = 'add';
-            $ipArgs[] = 'default';
-        } else {
-            $ipArgs[] = 'route';
-            $ipArgs[] = 'replace';
-            $ipArgs[] = $dest;
-        }
+        $ipArgs[] = 'route';
+        $ipArgs[] = $delete ? 'del' : 'replace';
+        $ipArgs[] = $dest;
 
         if ($gateway) {
             $ipArgs[] = 'via';
@@ -385,8 +472,10 @@ class NetworkSubsystem extends AbstractSubsystem
 
         $result = $priv->ip(...$ipArgs);
 
-        if (!$result['success']) {
-            $errors[] = "Failed to add route to {$dest}: " . $result['output'];
+        // An interrupted apply may not have installed the candidate route.
+        if (!$result['success'] && !($delete && preg_match('/No such process|Cannot find device|No such device/', $result['output']))) {
+            $action = $delete ? 'remove' : 'apply';
+            $errors[] = "Failed to {$action} route to {$dest}: " . $result['output'];
         }
     }
 
@@ -404,90 +493,11 @@ class NetworkSubsystem extends AbstractSubsystem
      */
     private function stopPppoe(PrivilegedExecutor $priv, string $iface): void
     {
-        // Kill pppd using this peer config
-        $priv->pkillPattern("pppd call pppoe-{$iface}");
-
-        // Also kill any pppoe-related processes for this interface
-        $priv->pkillPattern("pppoe.*{$iface}");
+        $priv->stopPppoe($iface);
     }
 
     private function hasStaticDns(array $config): bool
     {
-        return !empty($this->resolveNameservers($config));
-    }
-
-    private function flattenStrings($value): array
-    {
-        if (!is_array($value)) {
-            return (!empty($value) && is_string($value)) ? [$value] : [];
-        }
-
-        $result = [];
-        foreach ($value as $item) {
-            if (is_array($item)) {
-                $result = array_merge($result, $this->flattenStrings($item));
-            } elseif (!empty($item) && is_string($item)) {
-                $result[] = $item;
-            }
-        }
-
-        return $result;
-    }
-
-    /**
-     * Resolve static DNS nameservers without losing explicit empty lists.
-     *
-     * @param array $config Full system configuration
-     * @return array Nameserver list
-     */
-    private function resolveNameservers(array $config): array
-    {
-        $system = $config['system'] ?? [];
-        if (is_array($system) && array_key_exists('nameservers', $system)) {
-            return $this->flattenStrings($system['nameservers']);
-        }
-
-        $network = $config['network'] ?? [];
-        if (is_array($network) && array_key_exists('dns', $network)) {
-            $dns = $network['dns'];
-
-            if (is_array($dns) && array_key_exists('nameservers', $dns)) {
-                return $this->flattenStrings($dns['nameservers']);
-            }
-
-            return $this->flattenStrings($dns);
-        }
-
-        return ['1.1.1.1'];
-    }
-
-    /**
-     * Get the current IP address on an interface.
-     */
-    private function getCurrentAddress(string $iface): ?string
-    {
-        // Read-only operation, no privilege needed
-        $result = $this->exec("ip -o addr show dev " . escapeshellarg($iface) . " scope global");
-
-        if (preg_match('/inet\s+(\S+)/', $result['output'], $matches)) {
-            return $matches[1];
-        }
-
-        return null;
-    }
-
-    /**
-     * Get the current default gateway.
-     */
-    private function getCurrentGateway(): ?string
-    {
-        // Read-only operation, no privilege needed
-        $result = $this->exec('ip route show default');
-
-        if (preg_match('/default via (\S+)/', $result['output'], $matches)) {
-            return $matches[1];
-        }
-
-        return null;
+        return (new DnsSubsystem())->resolveNameservers($config) !== [];
     }
 }

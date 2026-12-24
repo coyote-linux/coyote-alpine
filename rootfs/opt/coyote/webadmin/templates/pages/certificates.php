@@ -11,7 +11,6 @@ $totalCount = (int)($totalCount ?? count($certificates));
 
 <div class="page-header">
     <a href="/certificates/upload" class="btn btn-primary">Upload Certificate</a>
-    <a href="/certificates/acme" class="btn btn-primary">ACME / Let's Encrypt</a>
 </div>
 
 <div class="dashboard-grid">
@@ -52,26 +51,34 @@ $totalCount = (int)($totalCount ?? count($certificates));
                 </tr>
                 <tr>
                     <td><strong>Valid From</strong></td>
-                    <td><?= htmlspecialchars($currentSslCertInfo['valid_from'] ?? '-') ?></td>
+                    <td><?= htmlspecialchars($currentSslCertInfo['valid_from_human'] ?? '-') ?></td>
                 </tr>
                 <tr>
                     <td><strong>Valid Until</strong></td>
-                    <td><?= htmlspecialchars($currentSslCertInfo['valid_to'] ?? '-') ?></td>
+                    <td><?= htmlspecialchars($currentSslCertInfo['valid_to_human'] ?? '-') ?></td>
+                </tr>
+                <tr>
+                    <td><strong>SHA-256 fingerprint</strong></td>
+                    <td><code><?= htmlspecialchars($currentSslCertInfo['fingerprint_sha256'] ?? '-') ?></code></td>
                 </tr>
             </table>
         </div>
         <?php else: ?>
-        <p><em>No SSL certificate is currently configured. The web admin is using its default self-signed certificate.</em></p>
+        <p><em>Could not verify the certificate currently served by WebAdmin.</em></p>
         <?php endif; ?>
 
-        <h4 style="margin-top: 1.5rem;">Select Server Certificate</h4>
+        <h4 style="margin-top: 1.5rem;">Replace or renew the WebAdmin certificate</h4>
+        <p>ACME issuance and automatic renewal are disabled. This HTTPS-only service cannot answer HTTP-01 challenges on port 80.
+            Renew with your certificate provider, then upload the new server certificate and matching key here.</p>
+        <p>Applying a certificate immediately changes the HTTPS listener and persists across reboots.
+            Check that the certificate covers the address you use for WebAdmin.</p>
         <?php if (empty($serverCerts)): ?>
-        <p>No server certificates are available. <a href="/certificates/upload">Upload</a> or <a href="/certificates/acme">request</a> a certificate first.</p>
+        <p>No server certificates are available. <a href="/certificates/upload">Upload a server certificate</a> first.</p>
         <?php else: ?>
         <form method="post" action="/certificates/ssl">
             <div class="form-group">
                 <label for="ssl_cert_id">Server Certificate</label>
-                <select id="ssl_cert_id" name="ssl_cert_id">
+                <select id="ssl_cert_id" name="ssl_cert_id" required>
                     <option value="">-- Select a certificate --</option>
                     <?php foreach ($serverCerts as $cert): ?>
                     <option value="<?= htmlspecialchars($cert['id'] ?? '') ?>" <?= ($cert['id'] ?? '') === ($currentSslCertId ?? '') ? 'selected' : '' ?>>

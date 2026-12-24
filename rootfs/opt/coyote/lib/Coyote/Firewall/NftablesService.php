@@ -3,6 +3,7 @@
 namespace Coyote\Firewall;
 
 use Coyote\Util\Logger;
+use Coyote\System\PrivilegedExecutor;
 
 /**
  * Core interface to nftables command.
@@ -21,8 +22,7 @@ class NftablesService
     /** @var Logger */
     private Logger $logger;
 
-    /** @var bool Whether to use doas for privilege escalation */
-    private bool $useDoas = false;
+    private PrivilegedExecutor $executor;
 
     private string $lastError = '';
 
@@ -33,80 +33,35 @@ class NftablesService
     {
         $this->logger = new Logger('coyote-nftables');
 
-        // Use doas if not running as root
-        if (posix_getuid() !== 0) {
-            $this->useDoas = true;
-        }
+        $this->executor = new PrivilegedExecutor();
     }
 
-    /**
-     * Get the nft command with optional doas prefix.
-     *
-     * @return string Command string
-     */
-    private function getNftCommand(): string
-    {
-        if ($this->useDoas) {
-            return 'doas ' . $this->nft;
-        }
-        return $this->nft;
-    }
-
-    /**
-     * Load a complete ruleset file atomically.
-     *
-     * @param string $path Path to the .nft ruleset file
-     * @return bool True if successful
-     */
-    public function loadRuleset(string $path): bool
+    /** Validate and apply the same in-memory bytes without any privileged path lookup. */
+    public function submitRuleset(string $rules, bool $checkOnly = false): bool
     {
         $this->lastError = '';
-
-        if (!file_exists($path)) {
-            $this->logger->error("Ruleset file not found: {$path}");
-            $this->lastError = "Ruleset file not found: {$path}";
-            return false;
+        $operation = $checkOnly ? 'nft-check' : 'nft-load';
+        $result = $this->executor->execute($operation, [], $rules);
+        if (!$result['success']) {
+            $this->lastError = $result['output'];
+            $this->logger->error("{$operation} failed: " . $this->lastError);
         }
-
-        $cmd = sprintf('%s -f %s 2>&1', $this->getNftCommand(), escapeshellarg($path));
-        exec($cmd, $output, $returnCode);
-
-        if ($returnCode !== 0) {
-            $this->lastError = trim(implode("\n", $output));
-            $this->logger->error("Failed to load ruleset: " . $this->lastError);
-            return false;
-        }
-
-        $this->logger->info("Ruleset loaded successfully from: {$path}");
-        return true;
+        return $result['success'];
     }
 
-    /**
-     * Validate a ruleset file without applying it.
-     *
-     * @param string $path Path to the .nft ruleset file
-     * @return bool True if valid
-     */
+    public function loadRuleset(string $path, bool $checkOnly = false): bool
+    {
+        $rules = !is_link($path) && is_file($path) ? file_get_contents($path) : false;
+        if ($rules === false) {
+            $this->lastError = "Cannot read ruleset file: {$path}";
+            return false;
+        }
+        return $this->submitRuleset($rules, $checkOnly);
+    }
+
     public function validateRuleset(string $path): bool
     {
-        $this->lastError = '';
-
-        if (!file_exists($path)) {
-            $this->lastError = "Ruleset file not found: {$path}";
-            return false;
-        }
-
-        // Use -c flag to check syntax without applying
-        $cmd = sprintf('%s -c -f %s 2>&1', $this->getNftCommand(), escapeshellarg($path));
-        exec($cmd, $output, $returnCode);
-
-        if ($returnCode !== 0) {
-            $this->lastError = trim(implode("\n", $output));
-            $this->logger->warning("Ruleset validation failed: " . $this->lastError);
-            return false;
-        }
-
-        return true;
+        return $this->loadRuleset($path, true);
     }
 
     public function getLastError(): string
@@ -121,54 +76,21 @@ class NftablesService
      */
     public function flush(): bool
     {
-        $cmd = sprintf('%s flush ruleset 2>&1', $this->getNftCommand());
-        exec($cmd, $output, $returnCode);
-
-        if ($returnCode !== 0) {
-            $this->logger->error("Failed to flush ruleset: " . implode("\n", $output));
-            return false;
-        }
-
-        $this->logger->info("Ruleset flushed");
-        return true;
+        return $this->executor->execute('nft-flush')['success'];
     }
 
-    /**
-     * Get current ruleset as JSON.
-     *
-     * @return array Ruleset as associative array, empty on failure
-     */
+    /** @return array Ruleset as associative array, empty on failure */
     public function getRulesetJson(): array
     {
-        $cmd = sprintf('%s -j list ruleset 2>&1', $this->getNftCommand());
-        exec($cmd, $output, $returnCode);
-
-        if ($returnCode !== 0) {
-            $this->logger->error("Failed to get ruleset JSON");
-            return [];
-        }
-
-        $json = implode("\n", $output);
-        $data = json_decode($json, true);
-
-        return $data ?? [];
+        $result = $this->executor->execute('nft-json');
+        $data = $result['success'] ? json_decode($result['output'], true) : null;
+        return is_array($data['nftables'] ?? null) && array_is_list($data['nftables']) ? $data : [];
     }
 
-    /**
-     * Get current ruleset as nft format text.
-     *
-     * @return string Ruleset text, empty on failure
-     */
-    public function getRulesetText(): string
+    public function getRulesetText(): ?string
     {
-        $cmd = sprintf('%s list ruleset 2>&1', $this->getNftCommand());
-        exec($cmd, $output, $returnCode);
-
-        if ($returnCode !== 0) {
-            return '';
-        }
-
-        return implode("\n", $output);
+        $result = $this->executor->execute('nft-list');
+        return $result['success'] ? $result['output'] : null;
     }
 
     /**
@@ -182,7 +104,7 @@ class NftablesService
             return false;
         }
 
-        $cmd = sprintf('%s -v 2>&1', $this->getNftCommand());
+        $cmd = sprintf('%s -v 2>&1', $this->nft);
         exec($cmd, $output, $returnCode);
 
         return $returnCode === 0;
@@ -195,7 +117,7 @@ class NftablesService
      */
     public function getVersion(): string
     {
-        $cmd = sprintf('%s -v 2>&1', $this->getNftCommand());
+        $cmd = sprintf('%s -v 2>&1', $this->nft);
         exec($cmd, $output, $returnCode);
 
         if ($returnCode === 0 && !empty($output)) {
@@ -213,61 +135,107 @@ class NftablesService
      */
     public function saveRuleset(string $path): bool
     {
-        $ruleset = $this->getRulesetText();
-
-        if (empty($ruleset)) {
-            // Empty ruleset is valid (no rules)
-            $ruleset = "# Empty ruleset\n";
+        $result = $this->executor->execute('nft-list');
+        if (!$result['success']) {
+            return false;
         }
+        $ruleset = "flush ruleset\n\n" . $result['output'];
 
         $header = sprintf(
             "#!/usr/sbin/nft -f\n# Coyote Linux Firewall - Saved ruleset\n# Date: %s\n\n",
             date('Y-m-d H:i:s')
         );
 
-        $result = file_put_contents($path, $header . $ruleset);
+        return $this->writeRuleset($path, $header . $ruleset);
+    }
 
-        if ($result === false) {
-            $this->logger->error("Failed to save ruleset to: {$path}");
+    /** The firewall state directory is shared with lighttpd, including during root CLI operations. */
+    public function writeRuleset(string $path, string $rules): bool
+    {
+        $tmp = dirname($path) . '/.rules-' . bin2hex(random_bytes(12));
+        $handle = fopen($tmp, 'xb');
+        if (!$handle) {
             return false;
         }
-
-        return true;
+        try {
+            if (fwrite($handle, $rules) !== strlen($rules) || !fflush($handle) || !rename($tmp, $path)) {
+                unlink($tmp);
+                return false;
+            }
+            return true;
+        } finally {
+            fclose($handle);
+        }
     }
 
     /**
-     * Get counters/statistics for monitoring.
-     *
-     * @return array Statistics array
+     * Inspect a single kernel snapshot. A failed query is different from an
+     * empty ruleset. Only explicit inline rule counters measure traffic.
      */
-    public function getCounters(): array
+    public function getRulesetStatus(): ?array
     {
-        $stats = [
-            'tables' => 0,
-            'chains' => 0,
-            'rules' => 0,
-            'sets' => 0,
-        ];
-
         $ruleset = $this->getRulesetJson();
-
-        if (empty($ruleset) || !isset($ruleset['nftables'])) {
-            return $stats;
+        if (!isset($ruleset['nftables'])) {
+            return null;
         }
 
+        $objects = ['tables' => 0, 'chains' => 0, 'rules' => 0, 'sets' => 0];
+        $policies = $jumps = $counters = [];
+        $nat = ['dnat' => 0, 'masquerade' => 0, 'snat' => 0];
         foreach ($ruleset['nftables'] as $item) {
             if (isset($item['table'])) {
-                $stats['tables']++;
-            } elseif (isset($item['chain'])) {
-                $stats['chains']++;
-            } elseif (isset($item['rule'])) {
-                $stats['rules']++;
+                $objects['tables']++;
             } elseif (isset($item['set'])) {
-                $stats['sets']++;
+                $objects['sets']++;
+            } elseif (isset($item['chain'])) {
+                $objects['chains']++;
+                $chain = $item['chain'];
+                $name = $chain['name'] ?? '';
+                if (($chain['family'] ?? '') === 'inet' && ($chain['table'] ?? '') === 'filter'
+                    && ($chain['type'] ?? '') === 'filter' && ($chain['hook'] ?? '') === $name
+                    && in_array($name, ['input', 'forward'], true)) {
+                    $policies[$name] = $chain['policy'] ?? null;
+                }
+            } elseif (isset($item['rule'])) {
+                $objects['rules']++;
+                $rule = $item['rule'];
+                $table = ($rule['family'] ?? '') . ' ' . ($rule['table'] ?? '');
+                $chain = $rule['chain'] ?? '';
+                $key = "{$table}/{$chain}";
+                foreach ($rule['expr'] ?? [] as $expr) {
+                    if ($table === 'inet filter' && isset($expr['jump']['target'])) {
+                        $jumps[$chain][$expr['jump']['target']] = true;
+                    }
+                    if ($table === 'inet nat' && is_array($expr)) {
+                        foreach (array_intersect_key($expr, $nat) as $action => $_) {
+                            $nat[$action]++;
+                        }
+                    }
+                    $counter = $expr['counter'] ?? null;
+                    if (isset($counter['packets'], $counter['bytes'])) {
+                        $counters[$key] ??= ['packets' => 0, 'bytes' => 0];
+                        $counters[$key]['packets'] += $counter['packets'];
+                        $counters[$key]['bytes'] += $counter['bytes'];
+                    }
+                }
             }
         }
 
-        return $stats;
+        // Match RulesetBuilder's hooked chains and both ACL dispatches.
+        // A foreign table or flushed chains alone do not protect the router.
+        return [
+            'active' => isset($policies['input'], $policies['forward'],
+                $jumps['input']['coyote-local-acls'], $jumps['forward']['coyote-user-acls']),
+            'policies' => $policies,
+            'object_counts' => $objects,
+            'counters' => $counters,
+            'nat' => $nat,
+        ];
+    }
+
+    public function getCounters(): array
+    {
+        return $this->getRulesetStatus()['counters'] ?? [];
     }
 
     /**
@@ -370,23 +338,11 @@ class NftablesService
      */
     public function listSetElements(string $family, string $table, string $set): array
     {
-        $cmd = sprintf(
-            '%s -j list set %s %s %s 2>&1',
-            $this->getNftCommand(),
-            escapeshellarg($family),
-            escapeshellarg($table),
-            escapeshellarg($set)
-        );
-
-        exec($cmd, $output, $returnCode);
-
-        if ($returnCode !== 0) {
+        if ($family !== 'inet' || $table !== 'filter') {
             return [];
         }
-
-        $json = implode("\n", $output);
-        $data = json_decode($json, true);
-
+        $result = $this->executor->execute('nft-set', [$set]);
+        $data = $result['success'] ? json_decode($result['output'], true) : [];
         if (!isset($data['nftables'])) {
             return [];
         }
@@ -411,18 +367,8 @@ class NftablesService
      */
     public function addSetElement(string $family, string $table, string $set, string $element): bool
     {
-        $cmd = sprintf(
-            '%s add element %s %s %s { %s } 2>&1',
-            $this->getNftCommand(),
-            escapeshellarg($family),
-            escapeshellarg($table),
-            escapeshellarg($set),
-            escapeshellarg($element)
-        );
-
-        exec($cmd, $output, $returnCode);
-
-        return $returnCode === 0;
+        return $family === 'inet' && $table === 'filter'
+            && $this->executor->execute('nft-add', [$set, $element])['success'];
     }
 
     /**
@@ -436,50 +382,24 @@ class NftablesService
      */
     public function deleteSetElement(string $family, string $table, string $set, string $element): bool
     {
-        $cmd = sprintf(
-            '%s delete element %s %s %s { %s } 2>&1',
-            $this->getNftCommand(),
-            escapeshellarg($family),
-            escapeshellarg($table),
-            escapeshellarg($set),
-            escapeshellarg($element)
-        );
-
-        exec($cmd, $output, $returnCode);
-
-        return $returnCode === 0;
+        return $family === 'inet' && $table === 'filter'
+            && $this->executor->execute('nft-delete', [$set, $element])['success'];
     }
 
-    /**
-     * Get active connection count from conntrack.
-     *
-     * @return int Connection count
-     */
-    public function getConnectionCount(): int
+    private function readConntrack(string $name): ?int
     {
-        $conntrackFile = '/proc/sys/net/netfilter/nf_conntrack_count';
-
-        if (file_exists($conntrackFile)) {
-            return (int) trim(file_get_contents($conntrackFile));
-        }
-
-        return 0;
+        $value = @file_get_contents('/proc/sys/net/netfilter/nf_conntrack_' . $name);
+        return $value !== false && preg_match('/^[0-9]+$/D', trim($value)) ? (int)$value : null;
     }
 
-    /**
-     * Get conntrack max connections.
-     *
-     * @return int Max connections
-     */
-    public function getConnectionMax(): int
+    public function getConnectionCount(): ?int
     {
-        $conntrackFile = '/proc/sys/net/netfilter/nf_conntrack_max';
+        return $this->readConntrack('count');
+    }
 
-        if (file_exists($conntrackFile)) {
-            return (int) trim(file_get_contents($conntrackFile));
-        }
-
-        return 0;
+    public function getConnectionMax(): ?int
+    {
+        return $this->readConntrack('max');
     }
 
     /**

@@ -164,7 +164,7 @@ $defaults = $defaults ?? [];
                 <li><strong>Create Backends</strong> &mdash; Define server groups with balance algorithms and health checks.</li>
                 <li><strong>Create Frontends</strong> &mdash; Define listener addresses and map them to backends.</li>
                 <li><strong>Enable</strong> &mdash; Turn on the load balancer in <a href="/loadbalancer/settings">Settings</a>.</li>
-                <li><strong>Apply Config</strong> &mdash; Apply changes via <a href="/system">System</a> to activate.</li>
+                <li><strong>Apply Config</strong> &mdash; Review and activate your changes on the <a href="/apply">Apply</a> page.</li>
             </ol>
         </div>
     </div>

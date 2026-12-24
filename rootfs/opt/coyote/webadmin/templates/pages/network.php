@@ -5,7 +5,9 @@
 $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChanges' => false, 'requiresCountdown' => false];
 ?>
 
-<?php if ($applyStatus['pending']): ?>
+<?php if ($applyStatus['recovering'] ?? false): ?>
+<div class="alert alert-danger">Configuration recovery is in progress. The watchdog will retry automatically.</div>
+<?php elseif ($applyStatus['pending']): ?>
 <!-- Confirmation countdown modal -->
 <div class="apply-countdown-overlay" id="countdown-overlay">
     <div class="apply-countdown-modal">
@@ -17,9 +19,11 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
         <p>If you don't confirm, the previous configuration will be restored automatically.</p>
         <div class="countdown-actions">
             <form method="post" action="/system/config/confirm" style="display: inline;">
+                <input type="hidden" name="transaction" value="<?= htmlspecialchars($applyStatus['transaction']) ?>">
                 <button type="submit" class="btn btn-primary btn-large">Confirm &amp; Save</button>
             </form>
             <form method="post" action="/system/config/cancel" style="display: inline;">
+                <input type="hidden" name="transaction" value="<?= htmlspecialchars($applyStatus['transaction']) ?>">
                 <button type="submit" class="btn btn-danger">Cancel &amp; Rollback</button>
             </form>
         </div>
@@ -50,11 +54,11 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
     <div class="card full-width apply-config-card <?= $applyStatus['requiresCountdown'] ? 'countdown-required' : 'no-countdown' ?>">
         <h3>Pending Configuration Changes</h3>
         <?php if ($applyStatus['requiresCountdown']): ?>
-        <p>You have uncommitted changes that include <strong>network settings</strong>.</p>
+        <p>The shared draft requires confirmation.</p>
         <p class="countdown-warning">These changes could affect remote access. After applying, you will have <strong>60 seconds</strong> to confirm before automatic rollback.</p>
         <?php else: ?>
         <p>You have uncommitted changes that have not been applied to the system.</p>
-        <p class="safe-apply-note">These changes are safe and will be applied immediately.</p>
+        <p class="safe-apply-note">Apply Configuration will activate and save the entire draft without a countdown.</p>
         <?php endif; ?>
         <div class="apply-actions">
             <form method="post" action="/system/config/apply" style="display: inline;">
@@ -80,7 +84,7 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
                     <th>MAC Address</th>
                     <th>Configuration</th>
                     <th>State</th>
-                    <th>IPv4 Address</th>
+                    <th>IP Addresses</th>
                     <th>RX / TX</th>
                     <th>Actions</th>
                 </tr>
@@ -93,10 +97,16 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
                     <td>
                         <?php if ($iface['configured'] && isset($iface['config']['type'])): ?>
                             <?php $type = $iface['config']['type']; ?>
-                            <?php if ($type === 'static'): ?>
+                            <?php if (!($iface['config']['enabled'] ?? true)): ?>
+                                <span class="config-badge config-disabled">Disabled</span>
+                            <?php elseif ($type === 'static'): ?>
                                 <span class="config-badge config-static">Static</span>
                             <?php elseif ($type === 'dhcp'): ?>
                                 <span class="config-badge config-dhcp">DHCP</span>
+                            <?php elseif ($type === 'pppoe'): ?>
+                                <span class="config-badge config-dhcp">PPPoE</span>
+                            <?php elseif ($type === 'bridge'): ?>
+                                <span class="config-badge config-disabled">Bridge unsupported</span>
                             <?php else: ?>
                                 <span class="config-badge config-disabled">Disabled</span>
                             <?php endif; ?>
@@ -110,7 +120,7 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
                         </span>
                     </td>
                     <td>
-                        <?php $addresses = $iface['ipv4'] ?? []; ?>
+                        <?php $addresses = array_merge($iface['ipv4'] ?? [], $iface['ipv6'] ?? []); ?>
                         <?php if (!empty($addresses)): ?>
                             <?= htmlspecialchars(implode(', ', $addresses)) ?>
                         <?php else: ?>
@@ -136,26 +146,30 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
     </div>
 
     <div class="card full-width">
-        <h3>Routing Table <a href="/network/routes" class="btn btn-small btn-primary" style="margin-left: 1rem;">Edit Routes</a></h3>
+        <h3>Live Routing Table <a href="/network/routes" class="btn btn-small btn-primary" style="margin-left: 1rem;">Edit Routes</a></h3>
         <table>
             <thead>
                 <tr>
+                    <th>Family</th>
                     <th>Destination</th>
                     <th>Gateway</th>
+                    <th>Metric</th>
                     <th>Interface</th>
                 </tr>
             </thead>
             <tbody>
                 <?php foreach ($routes ?? [] as $route): ?>
                 <tr>
+                    <td><?= ($route['family'] ?? '') === 'ipv6' ? 'IPv6' : 'IPv4' ?></td>
                     <td><?= htmlspecialchars($route['destination'] ?? '-') ?></td>
                     <td><?= htmlspecialchars($route['gateway'] ?? '-') ?></td>
+                    <td><?= htmlspecialchars($route['metric'] ?? '-') ?></td>
                     <td><?= htmlspecialchars($route['interface'] ?? '-') ?></td>
                 </tr>
                 <?php endforeach; ?>
                 <?php if (empty($routes)): ?>
                 <tr>
-                    <td colspan="3" class="text-center text-muted">No routes configured</td>
+                    <td colspan="5" class="text-center text-muted">No live routes found</td>
                 </tr>
                 <?php endif; ?>
             </tbody>

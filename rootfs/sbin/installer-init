@@ -35,6 +35,12 @@ fi
 # Clear screen
 printf '\033[2J\033[H'
 
+# The installer initramfs is shared by the install and rescue menu entries.
+if grep -qw rescue /proc/cmdline; then
+    echo "Coyote installer rescue shell. Type exit to start the installer."
+    setsid sh -c 'exec /bin/sh -i </dev/tty1 >/dev/tty1 2>&1'
+fi
+
 # Run the installer on tty1
 # Use setsid to create a new session and control the tty
 if [ -x /usr/bin/installer.sh ]; then

@@ -17,6 +17,8 @@ $labels = [
 <div class="dashboard-grid">
     <div class="card full-width">
         <h3>Upload Certificate or Key</h3>
+        <p>Use PEM format. For WebAdmin, choose Server Certificate and put the server certificate before any intermediates.
+            Include its unencrypted private key in the same PEM or upload the matching key separately as a Private Key.</p>
         <form method="post" action="/certificates/upload" enctype="multipart/form-data">
             <div class="form-group">
                 <label for="name">Name</label>
@@ -34,7 +36,7 @@ $labels = [
 
             <div class="form-group">
                 <label for="certificate">Certificate or Key File</label>
-                <input type="file" id="certificate" name="certificate" accept=".pem,.crt,.cer,.key,.p12,.pfx">
+                <input type="file" id="certificate" name="certificate" accept=".pem,.crt,.cer,.key">
                 <small class="text-muted">If both a file and PEM content are provided, the uploaded file is used.</small>
             </div>
 

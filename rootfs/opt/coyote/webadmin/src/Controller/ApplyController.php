@@ -62,7 +62,7 @@ class ApplyController extends BaseController
      */
     public function confirm(array $params = []): void
     {
-        $result = $this->applyService->confirm();
+        $result = $this->applyService->confirm((string)$this->post('transaction', ''));
 
         if ($result['success']) {
             $this->flash('success', $result['message']);
@@ -78,7 +78,7 @@ class ApplyController extends BaseController
      */
     public function cancel(array $params = []): void
     {
-        $result = $this->applyService->cancel();
+        $result = $this->applyService->cancel((string)$this->post('transaction', ''));
 
         if ($result['success']) {
             $this->flash('info', $result['message']);

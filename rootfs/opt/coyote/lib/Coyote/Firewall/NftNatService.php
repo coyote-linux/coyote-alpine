@@ -319,101 +319,62 @@ class NftNatService
     private function processPortForwards(array $portForwards): void
     {
         foreach ($portForwards as $fwd) {
-            $rules = $this->buildPortForwardRules($fwd);
-            if (!empty($rules['dnat'])) {
-                $this->dnatRules[] = $rules['dnat'];
+            if (!is_array($fwd) || (array_key_exists('enabled', $fwd) && !is_bool($fwd['enabled']))) {
+                throw new \InvalidArgumentException('Invalid port forward entry or enabled flag.');
             }
-            if (!empty($rules['filter'])) {
-                $this->forwardAclRules[] = $rules['filter'];
+            if (!($fwd['enabled'] ?? true)) {
+                continue;
             }
-        }
-    }
-
-    /**
-     * Build DNAT and filter rules for a port forward.
-     *
-     * @param array $config Port forward configuration
-     * @return array Array with 'dnat' and 'filter' rules
-     */
-    private function buildPortForwardRules(array $config): array
-    {
-        $result = ['dnat' => null, 'filter' => null];
-
-        $protocol = strtolower($config['protocol'] ?? 'tcp');
-        $externalPort = $config['external_port'] ?? $config['port'] ?? null;
-        $internalIp = $config['internal_ip'] ?? $config['destination'] ?? null;
-        $internalPort = $config['internal_port'] ?? $externalPort;
-        $interface = $config['interface'] ?? $config['in_interface'] ?? null;
-        $sourceRestrict = $config['source'] ?? $config['allowed_sources'] ?? null;
-        $enabled = $config['enabled'] ?? true;
-        $comment = $config['comment'] ?? $config['description'] ?? null;
-
-        if (!$enabled) {
-            return $result;
-        }
-
-        if (!$externalPort || !$internalIp) {
-            $this->logger->warning('Port forward missing external_port or internal_ip');
-            return $result;
-        }
-
-        // Build DNAT rule
-        $dnatParts = [];
-
-        // Input interface
-        if ($interface) {
-            $interfaces = $this->resolver->resolve($interface);
-            $iface = $interfaces[0] ?? $interface;
-            $dnatParts[] = "iifname \"{$iface}\"";
-        }
-
-        // Source restriction
-        if ($sourceRestrict) {
-            if (is_array($sourceRestrict)) {
-                $sourceRestrict = implode(', ', $sourceRestrict);
-                $dnatParts[] = "ip saddr { {$sourceRestrict} }";
-            } else {
-                $dnatParts[] = "ip saddr {$sourceRestrict}";
+            $errors = $this->validatePortForward($fwd);
+            if ($errors) {
+                throw new \InvalidArgumentException(implode(' ', $errors));
             }
-        }
 
-        // Protocol and port
-        $dnatParts[] = "{$protocol} dport {$externalPort}";
+            $protocol = strtolower($fwd['protocol'] ?? 'tcp');
+            $external = (int)($fwd['external_port'] ?? $fwd['port']);
+            $internal = (int)($fwd['internal_port'] ?? $external);
+            $ip = $fwd['internal_ip'] ?? $fwd['destination'];
+            $target = $external === $internal ? $ip : "{$ip}:{$internal}";
+            $comment = $fwd['comment'] ?? $fwd['description'] ?? '';
 
-        // DNAT action (use 'dnat ip to' for inet table disambiguation)
-        $dnatTarget = $internalIp;
-        if ($internalPort != $externalPort) {
-            $dnatTarget .= ":{$internalPort}";
-        }
-        $dnatParts[] = "dnat ip to {$dnatTarget}";
+            // Share the exact same ingress constraints before and after DNAT.
+            $matches = [];
+            $interface = $fwd['interface'] ?? $fwd['in_interface'] ?? '';
+            if ($interface !== '') {
+                $interfaces = $this->resolver->resolve($interface);
+                if (!$interfaces) {
+                    throw new \InvalidArgumentException('Port forward input interface did not resolve.');
+                }
+                foreach ($interfaces as $name) {
+                    if (!preg_match('/\A[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}\z/', $name)) {
+                        throw new \InvalidArgumentException('Invalid resolved port forward interface.');
+                    }
+                }
+                $names = '"' . implode('", "', $interfaces) . '"';
+                $matches[] = count($interfaces) === 1 ? "iifname {$names}" : "iifname { {$names} }";
+            }
 
-        // Comment (must come after action in nftables)
-        if ($comment) {
-            $dnatParts[] = "comment \"{$comment}\"";
-        }
+            $sources = $fwd['source'] ?? $fwd['allowed_sources'] ?? '';
+            if (is_array($sources) && $sources) {
+                $matches[] = 'ip saddr { ' . implode(', ', $sources) . ' }';
+            } elseif (is_string($sources) && $sources !== '') {
+                $matches[] = "ip saddr {$sources}";
+            }
 
-        $result['dnat'] = implode(' ', $dnatParts);
+            foreach ($protocol === 'both' ? ['tcp', 'udp'] : [$protocol] as $transport) {
+                // Avoid redirecting unrelated transit traffic on the same port.
+                $dnat = [...$matches, 'meta nfproto ipv4 fib daddr type local',
+                    "{$transport} dport {$external}", "dnat ip to {$target}"];
+                if ($comment !== '') {
+                    $dnat[] = "comment \"{$comment}\"";
+                }
+                $this->dnatRules[] = implode(' ', $dnat);
 
-        // Build filter rule to allow forwarded traffic
-        $filterParts = [];
-        $filterParts[] = "{$protocol} dport {$internalPort}";
-        $filterParts[] = "ip daddr {$internalIp}";
-
-        // Source restriction in filter too
-        if ($sourceRestrict) {
-            if (is_array($sourceRestrict)) {
-                $sourceRestrict = implode(', ', $sourceRestrict);
-                $filterParts[] = "ip saddr { {$sourceRestrict} }";
-            } else {
-                $filterParts[] = "ip saddr {$sourceRestrict}";
+                // Direct traffic to the private host must still pass the user's ACLs.
+                $this->forwardAclRules[] = implode(' ', [...$matches, 'ct status dnat',
+                    "{$transport} dport {$internal}", "ct original proto-dst {$external}", "ip daddr {$ip}", 'accept']);
             }
         }
-
-        $filterParts[] = 'accept';
-
-        $result['filter'] = implode(' ', $filterParts);
-
-        return $result;
     }
 
     /**
@@ -463,13 +424,7 @@ class NftNatService
             'interface' => $interface,
         ];
 
-        $rules = $this->buildPortForwardRules($config);
-        if ($rules['dnat']) {
-            $this->dnatRules[] = $rules['dnat'];
-        }
-        if ($rules['filter']) {
-            $this->forwardAclRules[] = $rules['filter'];
-        }
+        $this->processPortForwards([$config]);
 
         return $this;
     }
@@ -585,31 +540,42 @@ class NftNatService
     public function validatePortForward(array $config): array
     {
         $errors = [];
-
-        $protocol = strtolower($config['protocol'] ?? 'tcp');
-        if (!in_array($protocol, ['tcp', 'udp', 'both'])) {
-            $errors[] = "Invalid protocol: {$protocol}";
+        $protocol = $config['protocol'] ?? 'tcp';
+        if (!is_string($protocol) || !in_array(strtolower($protocol), ['tcp', 'udp', 'both'], true)) {
+            $errors[] = 'Choose TCP, UDP or both.';
         }
 
-        $externalPort = $config['external_port'] ?? $config['port'] ?? null;
-        if (!$externalPort) {
-            $errors[] = 'External port is required';
-        } elseif (!is_numeric($externalPort) || $externalPort < 1 || $externalPort > 65535) {
-            $errors[] = 'External port must be between 1 and 65535';
+        $external = $config['external_port'] ?? $config['port'] ?? null;
+        foreach (['External' => $external, 'Internal' => $config['internal_port'] ?? $external] as $label => $port) {
+            if ((!is_int($port) && !is_string($port)) || !preg_match('/\A[0-9]{1,5}\z/', (string)$port)
+                || (int)$port < 1 || (int)$port > 65535) {
+                $errors[] = "{$label} port must be a whole number between 1 and 65535.";
+            }
         }
 
         $internalIp = $config['internal_ip'] ?? $config['destination'] ?? null;
-        if (!$internalIp) {
-            $errors[] = 'Internal IP is required';
-        } elseif (!filter_var($internalIp, FILTER_VALIDATE_IP)) {
-            $errors[] = 'Invalid internal IP address';
+        if (!is_string($internalIp) || !filter_var($internalIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            $errors[] = 'Port forwarding requires an internal IPv4 address.';
+        }
+        $interface = $config['interface'] ?? $config['in_interface'] ?? '';
+        if (!is_string($interface) || ($interface !== '' && !preg_match('/\A@?[a-zA-Z0-9_][a-zA-Z0-9_.:-]*\z/', $interface))) {
+            $errors[] = 'Invalid input interface.';
         }
 
-        $internalPort = $config['internal_port'] ?? $externalPort;
-        if ($internalPort && (!is_numeric($internalPort) || $internalPort < 1 || $internalPort > 65535)) {
-            $errors[] = 'Internal port must be between 1 and 65535';
+        $sources = $config['source'] ?? $config['allowed_sources'] ?? '';
+        if ($sources !== '') {
+            foreach (is_array($sources) ? $sources : [$sources] as $source) {
+                if (!is_string($source) || !preg_match('~\A([^/]+)(?:/(0|[1-9][0-9]?))?\z~', $source, $parts)
+                    || !filter_var($parts[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || (int)($parts[2] ?? 0) > 32) {
+                    $errors[] = 'Each source must be an IPv4 address or IPv4 network in CIDR notation.';
+                    break;
+                }
+            }
         }
-
+        $comment = $config['comment'] ?? $config['description'] ?? '';
+        if (!is_string($comment) || strlen($comment) > 127 || preg_match('/["\\\\\x00-\x1f\x7f]/', $comment)) {
+            $errors[] = 'Use a comment up to 127 bytes without double quotes, backslashes or control characters.';
+        }
         return $errors;
     }
 }

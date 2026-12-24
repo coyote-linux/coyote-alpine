@@ -1,0 +1,25 @@
+#!/bin/sh
+# Verify one release artifact. Sidecars keep their build-time filenames when
+# installed, so compare only the digest and never follow a path from a checksum.
+file=$1
+for part in "$file" "$file.sha256" "$file.sig"; do
+    if [ ! -f "$part" ] || [ -L "$part" ] || [ ! -s "$part" ]; then
+        echo "Missing or invalid release file: $part" >&2
+        exit 1
+    fi
+done
+
+[ "$(wc -c < "$file.sha256")" -le 4096 ] || exit 1
+[ "$(wc -c < "$file.sig")" -eq 64 ] || exit 1
+expected=$(cat "$file.sha256") || exit 1
+expected=${expected%% *}
+actual=$(sha256sum "$file") || exit 1
+if [ "${#expected}" != 64 ] || [ "$expected" != "${actual%% *}" ]; then
+    echo "SHA256 verification failed: $file" >&2
+    exit 1
+fi
+
+if ! /bin/verify-signature "$file" >/dev/null; then
+    echo "Signature verification failed: $file" >&2
+    exit 1
+fi

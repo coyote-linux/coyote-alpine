@@ -86,7 +86,7 @@
                     <td>Status</td>
                     <td>
                         <span class="status-badge status-<?= ($firewall['enabled'] ?? false) ? 'up' : 'down' ?>">
-                            <?= ($firewall['enabled'] ?? false) ? 'Enabled' : 'Disabled' ?>
+                            <?= htmlspecialchars(ucfirst($firewall['state'] ?? 'unavailable')) ?>
                         </span>
                     </td>
                 </tr>
@@ -102,13 +102,13 @@
         </table>
     </div>
 
-    <?php if (($features['loadbalancer'] ?? true)): ?>
+    <?php if (($features['loadbalancer'] ?? false)): ?>
     <div class="card">
         <h3>Load Balancer</h3>
         <p>
             Status:
-            <span class="status-badge status-<?= ($loadbalancer['running'] ?? false) ? 'up' : 'down' ?>">
-                <?= ($loadbalancer['running'] ?? false) ? 'Running' : 'Stopped' ?>
+            <span class="status-badge status-<?= ($services['haproxy']['running'] ?? false) ? 'up' : 'down' ?>">
+                <?= ($services['haproxy']['running'] ?? false) ? 'Running' : 'Stopped' ?>
             </span>
         </p>
     </div>

@@ -2,238 +2,68 @@
 
 namespace Coyote\Vpn;
 
-use Coyote\Util\Filesystem;
+use Coyote\System\PrivilegedExecutor;
+use RuntimeException;
 
 class OpenVpnService
 {
     public const CONFIG_DIR = '/etc/openvpn';
     public const LOG_DIR = '/var/log/openvpn';
-    public const PID_DIR = '/var/run/openvpn';
 
-    private EasyRsaService $easyRsaService;
-
-    public function __construct()
+    public function generateConfig(string $name, array $settings): string
     {
-        $this->easyRsaService = new EasyRsaService();
-    }
-
-    public function applyConfig(array $config): bool
-    {
-        $enabled = (bool)($config['enabled'] ?? false);
-        $instances = is_array($config['instances'] ?? null) ? $config['instances'] : [];
-
-        if (!Filesystem::ensureDir(self::CONFIG_DIR, 0755)) {
-            return false;
-        }
-
-        if (!Filesystem::ensureDir(self::LOG_DIR, 0755)) {
-            return false;
-        }
-
-        if (!Filesystem::ensureDir(self::PID_DIR, 0755)) {
-            return false;
-        }
-
-        $activeInstances = [];
-
-        foreach ($instances as $name => $instanceConfig) {
-            $instanceName = trim((string)$name);
-            if ($instanceName === '' || !preg_match('/^[a-zA-Z0-9._-]+$/', $instanceName)) {
-                continue;
-            }
-
-            $instance = is_array($instanceConfig) ? $instanceConfig : [];
-            $instanceEnabled = $enabled && (bool)($instance['enabled'] ?? true);
-            $configPath = self::CONFIG_DIR . '/' . $instanceName . '.conf';
-
-            if (!$instanceEnabled) {
-                $this->stop($instanceName);
-                if (file_exists($configPath)) {
-                    @unlink($configPath);
-                }
-                continue;
-            }
-
-            $mode = strtolower((string)($instance['mode'] ?? 'server'));
-            $content = $mode === 'client'
-                ? $this->generateClientConfig($instanceName, $instance)
-                : $this->generateServerConfig($instanceName, $instance);
-
-            if (!$this->writeConfigFile($configPath, $content)) {
-                return false;
-            }
-
-            if ($this->isRunning($instanceName)) {
-                if (!$this->restart($instanceName)) {
-                    return false;
-                }
-            } elseif (!$this->start($instanceName)) {
-                return false;
-            }
-
-            $activeInstances[$instanceName] = true;
-        }
-
-        $existingConfigs = glob(self::CONFIG_DIR . '/' . '*.conf');
-        if (is_array($existingConfigs)) {
-            foreach ($existingConfigs as $existingConfig) {
-                $existingName = basename($existingConfig, '.conf');
-                if (!isset($activeInstances[$existingName])) {
-                    $this->stop($existingName);
-                    @unlink($existingConfig);
-                }
-            }
-        }
-
-        return true;
-    }
-
-    public function generateServerConfig(string $name, array $instance): string
-    {
-        $port = (int)($instance['port'] ?? 1194);
-        if ($port < 1 || $port > 65535) {
-            $port = 1194;
-        }
-
-        $protocol = strtolower((string)($instance['protocol'] ?? 'udp'));
-        if (!in_array($protocol, ['udp', 'tcp'], true)) {
-            $protocol = 'udp';
-        }
-
-        $device = strtolower((string)($instance['device'] ?? 'tun'));
-        if (!in_array($device, ['tun', 'tap'], true)) {
-            $device = 'tun';
-        }
-
-        [$serverNetwork, $serverMask] = $this->networkToPair((string)($instance['network'] ?? '10.8.0.0/24'), '10.8.0.0', '255.255.255.0');
-        $keepaliveInterval = max(1, (int)($instance['keepalive_interval'] ?? 10));
-        $keepaliveTimeout = max(1, (int)($instance['keepalive_timeout'] ?? 120));
-        $cipher = (string)($instance['cipher'] ?? 'AES-256-GCM');
-        $auth = (string)($instance['auth'] ?? 'SHA256');
-        $certificateName = trim((string)($instance['certificate_name'] ?? $name));
-
-        $caPath = $this->easyRsaService->getCaCertPath() ?? (EasyRsaService::PKI_DIR . '/ca.crt');
-        $certPath = $this->easyRsaService->getServerCertPath($certificateName) ?? (EasyRsaService::PKI_DIR . '/issued/' . $certificateName . '.crt');
-        $keyPath = $this->easyRsaService->getServerKeyPath($certificateName) ?? (EasyRsaService::PKI_DIR . '/private/' . $certificateName . '.key');
-        $dhPath = $this->easyRsaService->getDhPath() ?? (EasyRsaService::PKI_DIR . '/dh.pem');
-        $crlPath = $this->easyRsaService->getCrlPath();
-
-        $pushRoutes = is_array($instance['push_routes'] ?? null) ? $instance['push_routes'] : [];
-        $pushDns = $this->normalizeDnsList($instance['push_dns'] ?? []);
-
+        VpnValidator::validate(['openvpn' => ['instances' => [$name => $settings]]]);
+        $instance = (new OpenVpnInstance($name, $settings))->toArray();
+        $server = $instance['mode'] === 'server';
         $lines = [
-            'port ' . $port,
-            'proto ' . $protocol,
-            'dev ' . $device,
-            'topology subnet',
-            'ca ' . $caPath,
-            'cert ' . $certPath,
-            'key ' . $keyPath,
-            'dh ' . $dhPath,
-            'server ' . $serverNetwork . ' ' . $serverMask,
-            'keepalive ' . $keepaliveInterval . ' ' . $keepaliveTimeout,
-            'cipher ' . $cipher,
-            'auth ' . $auth,
-            'status ' . self::LOG_DIR . '/' . $name . '-status.log',
+            '# Generated by Coyote Linux',
+            'dev ' . $instance['device'],
+            'proto ' . self::protocol($instance, $server),
+            'data-ciphers ' . $instance['cipher'],
+            'auth ' . $instance['auth'],
+            'status ' . self::LOG_DIR . '/' . $name . '-status.log 10',
             'log-append ' . self::LOG_DIR . '/' . $name . '.log',
-            'writepid ' . self::PID_DIR . '/' . $name . '.pid',
             'persist-key',
             'persist-tun',
+            'user nobody',
+            'group nobody',
             'verb 3',
         ];
-
-        if ((bool)($instance['client_to_client'] ?? false)) {
-            $lines[] = 'client-to-client';
-        }
-
-        if ($crlPath !== null) {
-            $lines[] = 'crl-verify ' . $crlPath;
-        }
-
-        foreach ($pushRoutes as $route) {
-            [$network, $mask] = $this->networkToPair((string)$route);
-            if ($network === '' || $mask === '') {
-                continue;
+        if ($server) {
+            $lines[] = 'port ' . $instance['port'];
+            $lines[] = 'topology subnet';
+            $lines[] = 'dh none';
+            $lines[] = 'remote-cert-tls client';
+            $lines[] = 'server ' . self::network($instance['network']);
+            $lines[] = 'keepalive ' . $instance['keepalive_interval'] . ' ' . $instance['keepalive_timeout'];
+            if ($instance['client_to_client']) {
+                $lines[] = 'client-to-client';
             }
-
-            $lines[] = 'push "route ' . $network . ' ' . $mask . '"';
+            foreach ($instance['push_routes'] as $route) {
+                $lines[] = 'push "route ' . self::network($route) . '"';
+            }
+            foreach ($instance['push_dns'] as $dns) {
+                $lines[] = 'push "dhcp-option DNS ' . $dns . '"';
+            }
+        } else {
+            $lines[] = 'client';
+            $lines[] = 'remote ' . $instance['remote_host'] . ' ' . $instance['remote_port'];
+            $lines[] = 'nobind';
+            $lines[] = 'remote-cert-tls server';
         }
-
-        foreach ($pushDns as $dnsServer) {
-            $lines[] = 'push "dhcp-option DNS ' . $dnsServer . '"';
-        }
-
+        $lines[] = VpnCredentials::openvpn($instance['certificate_name'] ?? $name, $server);
         return implode("\n", $lines) . "\n";
     }
 
-    public function generateClientConfig(string $name, array $instance): string
+    private static function protocol(array $instance, bool $server): string
     {
-        $port = (int)($instance['port'] ?? 1194);
-        if ($port < 1 || $port > 65535) {
-            $port = 1194;
-        }
-
-        $protocol = strtolower((string)($instance['protocol'] ?? 'udp'));
-        if (!in_array($protocol, ['udp', 'tcp'], true)) {
-            $protocol = 'udp';
-        }
-
-        $device = strtolower((string)($instance['device'] ?? 'tun'));
-        if (!in_array($device, ['tun', 'tap'], true)) {
-            $device = 'tun';
-        }
-
-        $remoteHost = trim((string)($instance['remote_host'] ?? ''));
-        $remotePort = (int)($instance['remote_port'] ?? $port);
-        if ($remotePort < 1 || $remotePort > 65535) {
-            $remotePort = $port;
-        }
-
-        $cipher = (string)($instance['cipher'] ?? 'AES-256-GCM');
-        $auth = (string)($instance['auth'] ?? 'SHA256');
-        $certificateName = trim((string)($instance['certificate_name'] ?? $name));
-
-        $caPath = $this->easyRsaService->getCaCertPath() ?? (EasyRsaService::PKI_DIR . '/ca.crt');
-        $certPath = $this->easyRsaService->getClientCertPath($certificateName) ?? (EasyRsaService::PKI_DIR . '/issued/' . $certificateName . '.crt');
-        $keyPath = $this->easyRsaService->getClientKeyPath($certificateName) ?? (EasyRsaService::PKI_DIR . '/private/' . $certificateName . '.key');
-
-        $lines = [
-            'client',
-            'proto ' . $protocol,
-            'dev ' . $device,
-            'remote ' . $remoteHost . ' ' . $remotePort,
-            'resolv-retry infinite',
-            'nobind',
-            'ca ' . $caPath,
-            'cert ' . $certPath,
-            'key ' . $keyPath,
-            'cipher ' . $cipher,
-            'auth ' . $auth,
-            'status ' . self::LOG_DIR . '/' . $name . '-status.log',
-            'log-append ' . self::LOG_DIR . '/' . $name . '.log',
-            'writepid ' . self::PID_DIR . '/' . $name . '.pid',
-            'persist-key',
-            'persist-tun',
-            'remote-cert-tls server',
-            'verb 3',
-        ];
-
-        return implode("\n", $lines) . "\n";
+        return $instance['protocol'] === 'udp' ? 'udp' : ($server ? 'tcp-server' : 'tcp-client');
     }
 
-    public function start(string $instanceName): bool
+    private static function network(string $cidr): string
     {
-        return $this->runServiceCommand($instanceName, 'start');
-    }
-
-    public function stop(string $instanceName): bool
-    {
-        return $this->runServiceCommand($instanceName, 'stop');
-    }
-
-    public function restart(string $instanceName): bool
-    {
-        return $this->runServiceCommand($instanceName, 'restart');
+        [$ip, $prefix] = explode('/', $cidr);
+        return $ip . ' ' . long2ip((0xffffffff << (32 - (int)$prefix)) & 0xffffffff);
     }
 
     public function isRunning(string $instanceName): bool
@@ -244,11 +74,11 @@ class OpenVpnService
     public function getStatus(string $instanceName): array
     {
         $running = $this->isRunning($instanceName);
-        $clients = $this->getConnectedClients($instanceName);
+        $clients = $running ? $this->getConnectedClients($instanceName) : [];
         $uptimeSeconds = 0;
 
-        $pidPath = self::PID_DIR . '/' . $instanceName . '.pid';
-        if (file_exists($pidPath)) {
+        $pidPath = '/run/openvpn.' . $instanceName . '.pid';
+        if ($running && file_exists($pidPath)) {
             $pidContent = file_get_contents($pidPath);
             $pid = $pidContent === false ? 0 : (int)trim($pidContent);
 
@@ -289,59 +119,31 @@ class OpenVpnService
         string $clientCert,
         string $clientKey
     ): string {
-        $protocol = strtolower((string)($serverConfig['protocol'] ?? 'udp'));
-        if (!in_array($protocol, ['udp', 'tcp'], true)) {
-            $protocol = 'udp';
+        VpnValidator::validate(['openvpn' => ['instances' => [$serverName => $serverConfig]]]);
+        $instance = (new OpenVpnInstance($serverName, $serverConfig))->toArray();
+        if ($instance['mode'] !== 'server' || !VpnValidator::host($instance['public_host'])) {
+            throw new RuntimeException('Set the public host of this OpenVPN server before exporting a client');
         }
-
-        $device = strtolower((string)($serverConfig['device'] ?? 'tun'));
-        if (!in_array($device, ['tun', 'tap'], true)) {
-            $device = 'tun';
+        if (!preg_match('/\A[a-zA-Z][a-zA-Z0-9_-]{0,63}\z/', $clientName)) {
+            throw new RuntimeException('Invalid OpenVPN client name');
         }
-
-        $remoteHost = trim((string)($serverConfig['public_host'] ?? $serverConfig['remote_host'] ?? $serverConfig['server_host'] ?? ''));
-        if ($remoteHost === '') {
-            $remoteHost = $serverName;
-        }
-
-        $remotePort = (int)($serverConfig['port'] ?? 1194);
-        if ($remotePort < 1 || $remotePort > 65535) {
-            $remotePort = 1194;
-        }
-
-        $cipher = (string)($serverConfig['cipher'] ?? 'AES-256-GCM');
-        $auth = (string)($serverConfig['auth'] ?? 'SHA256');
-
         $lines = [
             'client',
-            'dev ' . $device,
-            'proto ' . $protocol,
-            'remote ' . $remoteHost . ' ' . $remotePort,
+            'dev ' . $instance['device'],
+            'proto ' . self::protocol($instance, false),
+            'remote ' . $instance['public_host'] . ' ' . $instance['port'],
             'resolv-retry infinite',
             'nobind',
             'persist-key',
             'persist-tun',
             'remote-cert-tls server',
-            'cipher ' . $cipher,
-            'auth ' . $auth,
-            'setenv CLIENT_NAME ' . $clientName,
-            '<ca>',
-            trim($caCert),
-            '</ca>',
-            '<cert>',
-            trim($clientCert),
-            '</cert>',
-            '<key>',
-            trim($clientKey),
-            '</key>',
+            'verify-x509-name ' . ($instance['certificate_name'] ?? $serverName) . ' name',
+            'data-ciphers ' . $instance['cipher'],
+            'auth ' . $instance['auth'],
+            VpnCredentials::inline($caCert, $clientCert, $clientKey, false),
         ];
 
         return implode("\n", $lines) . "\n";
-    }
-
-    private function writeConfigFile(string $path, string $content): bool
-    {
-        return Filesystem::writeAtomic($path, $content, 0600);
     }
 
     private function parseStatusFile(string $path): array
@@ -391,88 +193,11 @@ class OpenVpnService
 
     private function runServiceCommand(string $instanceName, string $action): bool
     {
-        if ($instanceName === '' || !preg_match('/^[a-zA-Z0-9._-]+$/', $instanceName)) {
+        if ($instanceName === '' || !preg_match('/\A[a-zA-Z][a-zA-Z0-9_-]{0,63}\z/', $instanceName)) {
             return false;
         }
 
-        $serviceName = 'openvpn.' . $instanceName;
-        $prefix = posix_getuid() === 0 ? '' : 'doas ';
-        $command = $prefix
-            . 'rc-service '
-            . escapeshellarg($serviceName)
-            . ' '
-            . escapeshellarg($action)
-            . ' 2>&1';
-
-        exec($command, $output, $returnCode);
-        return $returnCode === 0;
-    }
-
-    private function networkToPair(string $value, string $fallbackNetwork = '', string $fallbackMask = ''): array
-    {
-        $trimmed = trim($value);
-        if ($trimmed !== '' && strpos($trimmed, '/') !== false) {
-            [$network, $prefix] = explode('/', $trimmed, 2);
-            $network = trim($network);
-            $prefixValue = (int)$prefix;
-
-            if (
-                filter_var($network, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
-                && $prefixValue >= 0
-                && $prefixValue <= 32
-            ) {
-                return [$network, $this->prefixToMask($prefixValue)];
-            }
-        }
-
-        if ($trimmed !== '' && preg_match('/^(\d+\.\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+\.\d+)$/', $trimmed, $matches)) {
-            return [$matches[1], $matches[2]];
-        }
-
-        return [$fallbackNetwork, $fallbackMask];
-    }
-
-    private function prefixToMask(int $prefix): string
-    {
-        if ($prefix <= 0) {
-            return '0.0.0.0';
-        }
-
-        if ($prefix >= 32) {
-            return '255.255.255.255';
-        }
-
-        $mask = (0xffffffff << (32 - $prefix)) & 0xffffffff;
-        return long2ip($mask);
-    }
-
-    private function normalizeDnsList(mixed $source): array
-    {
-        $values = [];
-
-        if (is_array($source)) {
-            $values = $source;
-        } elseif (is_string($source)) {
-            $parts = preg_split('/[\s,]+/', $source);
-            $values = is_array($parts) ? $parts : [];
-        }
-
-        $dnsList = [];
-
-        foreach ($values as $value) {
-            $dns = trim((string)$value);
-            if ($dns === '') {
-                continue;
-            }
-
-            if (filter_var($dns, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
-                continue;
-            }
-
-            $dnsList[] = $dns;
-        }
-
-        return array_values(array_unique($dnsList));
+        return (new PrivilegedExecutor())->rcService('openvpn.' . $instanceName, $action)['success'];
     }
 
     private function formatUptime(int $seconds): string

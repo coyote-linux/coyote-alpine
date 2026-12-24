@@ -1,9 +1,5 @@
 #!/bin/sh
-#
-# recovery-menu.sh - Recovery menu for boot issues
-#
-
-clear
+# Recovery menu for boot issues. This script runs as a child of PID 1.
 
 while true; do
     echo ""
@@ -17,40 +13,37 @@ while true; do
     echo "  4) Drop to shell"
     echo "  5) Continue normal boot"
     echo ""
-    echo -n "Select option [1-5]: "
+    printf 'Select option [1-5]: '
 
-    read choice
+    read -r choice || exit 1
 
     case "$choice" in
         1)
             /recovery/rollback-firmware.sh
             ;;
         2)
-            /recovery/edit-config.sh
+            /recovery/edit-config.sh || echo "Configuration edit failed. Check the configuration partition."
             ;;
         3)
-            echo ""
-            echo "This will reset all configuration to factory defaults."
-            echo -n "Are you sure? [y/N]: "
-            read confirm
+            echo "This resets system settings and login credentials. Backups and stored keys remain."
+            printf 'Reset to factory defaults and reboot? [y/N] '
+            read -r confirm || exit 1
             if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
-                # Remount config partition read-write
-                mount -o remount,rw /mnt/boot
-                rm -f /mnt/boot/config/system.json
-                mount -o remount,ro /mnt/boot
-                echo "Configuration reset. Rebooting..."
-                sleep 2
-                reboot -f
+                if /recovery/edit-config.sh --reset; then
+                    echo "Factory configuration verified. Rebooting..."
+                    reboot -f || echo "Reboot failed. Reboot manually."
+                else
+                    echo "Cannot verify reset. Check the configuration partition before rebooting."
+                fi
             fi
             ;;
         4)
-            echo ""
             echo "Entering shell. Type 'exit' to return to menu."
             /bin/sh
             ;;
         5)
             echo "Continuing boot..."
-            return 0
+            exit 0
             ;;
         *)
             echo "Invalid option"

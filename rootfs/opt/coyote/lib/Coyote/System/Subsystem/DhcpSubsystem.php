@@ -2,6 +2,8 @@
 
 namespace Coyote\System\Subsystem;
 
+use Coyote\Config\DhcpValidator;
+
 class DhcpSubsystem extends AbstractSubsystem
 {
     public function getName(): string
@@ -16,9 +18,7 @@ class DhcpSubsystem extends AbstractSubsystem
 
     public function getConfigKeys(): array
     {
-        return [
-            'services.dhcpd',
-        ];
+        return ['services.dhcpd', 'services.dns.enabled', 'services.dns.forwarders'];
     }
 
     public function hasChanges(array $working, array $running): bool
@@ -26,106 +26,99 @@ class DhcpSubsystem extends AbstractSubsystem
         return $this->valuesChanged($working, $running, $this->getConfigKeys());
     }
 
+    /** Called at boot after coyote-config provides net, and by live apply and rollback. */
     public function apply(array $config): array
     {
-        $errors = [];
+        $dhcp = $this->getNestedValue($config, 'services.dhcpd', []);
+        $errors = DhcpValidator::validate($dhcp);
+        if ($errors) {
+            return $this->failure('Invalid DHCP configuration', $errors);
+        }
+        $enabled = $dhcp['enabled'] ?? false;
+        $dns = $this->getNestedValue($config, 'services.dns', []);
+        $forwarding = $dns['enabled'] ?? false;
+        $needed = $enabled || $forwarding;
+        if ($enabled && !is_dir('/sys/class/net/' . $dhcp['interface'])) {
+            return $this->failure('DHCP interface not found', ["Interface {$dhcp['interface']} does not exist"]);
+        }
+
         $priv = $this->getPrivilegedExecutor();
+        $status = $priv->rcService('dnsmasq', 'status');
+        // OpenRC reports stopped as 3 and crashed as 32. Restart clears a crashed
+        // service's stale started state. Never treat a failed probe as stopped.
+        if (!in_array($status['code'], [0, 3, 32], true)) {
+            return $this->failure('Cannot determine dnsmasq status: ' . $status['output']);
+        }
+        $stopped = $status['code'] === 3;
 
-        $dhcpConfig = $this->getNestedValue($config, 'services.dhcpd', []);
-        $enabled = $dhcpConfig['enabled'] ?? false;
-
-        if (!$enabled) {
-            $result = $priv->writeFile('/etc/dnsmasq.d/dhcp.conf', '');
+        // The helper syntax-checks the fragment before its atomic replacement.
+        $fragment = $enabled ? $this->render($dhcp, $forwarding) : '';
+        if ($forwarding && !empty($dns['forwarders'])) {
+            $fragment .= "no-resolv\n";
+            foreach ($dns['forwarders'] as $server) {
+                $fragment .= "server={$server}\n";
+            }
+        }
+        $result = $priv->writeFile('/etc/dnsmasq.d/dhcp.conf', $fragment);
+        if (!$result['success']) {
+            return $this->failure('Cannot install DHCP configuration: ' . $result['output']);
+        }
+        if ($needed) {
+            // Test the complete Alpine configuration, including all other fragments,
+            // before stopping a running daemon. SIGHUP does not reread DHCP ranges.
+            $result = $priv->rcService('dnsmasq', 'checkconfig');
             if (!$result['success']) {
-                $errors[] = 'Failed to clear DHCP config: ' . $result['output'];
+                return $this->failure('Invalid dnsmasq configuration: ' . $result['output']);
             }
-
-            $result = $priv->rcService('dnsmasq', 'reload');
-            if (!$result['success']) {
-                $errors[] = 'Failed to reload dnsmasq: ' . $result['output'];
-            }
-
-            if (!empty($errors)) {
-                return $this->failure('DHCP disable had errors', $errors);
-            }
-
+            $action = $stopped ? 'start' : 'restart';
+        } elseif (!$stopped) {
+            $action = 'stop';
+        } else {
             return $this->success('DHCP server disabled');
         }
 
-        $interface = $dhcpConfig['interface'] ?? '';
-        $rangeStart = $dhcpConfig['range_start'] ?? '';
-        $rangeEnd = $dhcpConfig['range_end'] ?? '';
-        $subnetMask = $dhcpConfig['subnet_mask'] ?? '';
-        $gateway = $dhcpConfig['gateway'] ?? '';
-        $domain = $dhcpConfig['domain'] ?? '';
-        $dnsServers = $dhcpConfig['dns_servers'] ?? [];
-        $leaseTime = $dhcpConfig['lease_time'] ?? 86400;
-        $reservations = $dhcpConfig['reservations'] ?? [];
-
-        if (empty($interface) || empty($rangeStart) || empty($rangeEnd)) {
-            return $this->failure('DHCP configuration incomplete', ['Interface, range_start, and range_end are required']);
-        }
-
-        if (!file_exists("/sys/class/net/{$interface}")) {
-            return $this->failure('DHCP interface not found', ["Interface {$interface} does not exist"]);
-        }
-
-        $confLines = [];
-        $confLines[] = "interface={$interface}";
-        if (!empty($subnetMask)) {
-            $confLines[] = "dhcp-range={$rangeStart},{$rangeEnd},{$subnetMask},{$leaseTime}s";
-        } else {
-            $confLines[] = "dhcp-range={$rangeStart},{$rangeEnd},{$leaseTime}s";
-        }
-
-        if (!empty($gateway)) {
-            $confLines[] = "dhcp-option=option:router,{$gateway}";
-        }
-
-        if (!empty($dnsServers)) {
-            $dnsString = implode(',', $dnsServers);
-            $confLines[] = "dhcp-option=option:dns-server,{$dnsString}";
-        }
-
-        if (!empty($domain)) {
-            $confLines[] = "domain={$domain}";
-        }
-
-        foreach ($reservations as $reservation) {
-            $mac = $reservation['mac'] ?? '';
-            $ip = $reservation['ip'] ?? '';
-            $hostname = $reservation['hostname'] ?? '';
-
-            if (empty($mac) || empty($ip)) {
-                continue;
-            }
-
-            if (!empty($hostname)) {
-                $confLines[] = "dhcp-host={$mac},{$ip},{$hostname}";
-            } else {
-                $confLines[] = "dhcp-host={$mac},{$ip}";
-            }
-        }
-
-        $confContent = implode("\n", $confLines) . "\n";
-
-        $result = $priv->writeFile('/etc/dnsmasq.d/dhcp.conf', $confContent);
+        $result = $priv->rcService('dnsmasq', $action);
         if (!$result['success']) {
-            $errors[] = 'Failed to write DHCP config: ' . $result['output'];
+            return $this->failure("Failed to {$action} dnsmasq: " . $result['output']);
         }
+        $status = $priv->rcService('dnsmasq', 'status');
+        if ($status['code'] !== ($needed ? 0 : 3)) {
+            return $this->failure("Unexpected dnsmasq status after {$action}: " . $status['output']);
+        }
+        return $this->success($enabled ? "DHCP server configured on {$dhcp['interface']}" : 'DHCP server disabled');
+    }
 
-        $result = $priv->rcService('dnsmasq', 'reload');
-        if (!$result['success']) {
-            $startResult = $priv->rcService('dnsmasq', 'start');
-            if (!$startResult['success']) {
-                $errors[] = 'Failed to reload or start dnsmasq: ' . $startResult['output'];
+    private function render(array $dhcp, bool $forwarding): string
+    {
+        $range = [$dhcp['range_start'], $dhcp['range_end']];
+        if (($dhcp['subnet_mask'] ?? '') !== '') {
+            $range[] = $dhcp['subnet_mask'];
+        }
+        $range[] = ($dhcp['lease_time'] ?? 86400) . 's';
+        $lines = ['interface=' . $dhcp['interface'], 'dhcp-range=' . implode(',', $range)];
+        if (!$forwarding) {
+            // dnsmasq otherwise listens on port 53 even for DHCP-only service.
+            $lines[] = 'port=0';
+        }
+        if (($dhcp['gateway'] ?? '') !== '') {
+            $lines[] = 'dhcp-option=option:router,' . $dhcp['gateway'];
+        }
+        if ($dhcp['dns_servers'] ?? []) {
+            $lines[] = 'dhcp-option=option:dns-server,' . implode(',', $dhcp['dns_servers']);
+        } elseif (!$forwarding) {
+            // Do not advertise the appliance as a resolver when it cannot answer.
+            $lines[] = 'dhcp-option=option:dns-server';
+        }
+        if (($dhcp['domain'] ?? '') !== '') {
+            $lines[] = 'domain=' . $dhcp['domain'];
+        }
+        foreach ($dhcp['reservations'] ?? [] as $row) {
+            $host = [DhcpValidator::normalizeMac($row['mac']), $row['ip']];
+            if (($row['hostname'] ?? '') !== '') {
+                $host[] = $row['hostname'];
             }
+            $lines[] = 'dhcp-host=' . implode(',', $host);
         }
-
-        if (!empty($errors)) {
-            return $this->failure('DHCP configuration had errors', $errors);
-        }
-
-        return $this->success("DHCP server configured on {$interface}: {$rangeStart}-{$rangeEnd}");
+        return implode("\n", $lines) . "\n";
     }
 }

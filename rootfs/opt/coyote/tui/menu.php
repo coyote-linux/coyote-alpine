@@ -6,7 +6,12 @@
  * Text-based user interface for system configuration.
  */
 
+use Coyote\Config\RunningConfig;
+use Coyote\WebAdmin\Service\ApplyService;
+
 require_once '/opt/coyote/lib/autoload.php';
+require_once dirname(__DIR__) . '/webadmin/src/Service/ConfigService.php';
+require_once dirname(__DIR__) . '/webadmin/src/Service/ApplyService.php';
 
 // Define TUI root path
 define('TUI_ROOT', __DIR__);
@@ -85,7 +90,12 @@ function showMenu(array $items, string $title = ''): ?string
     echo "\n  \033[1;32m0.\033[0m Back/Exit\n";
     echo "\n\033[1mSelect option:\033[0m ";
 
-    $input = trim(fgets(STDIN));
+    $line = fgets(STDIN);
+    if ($line === false) {
+        // A disconnected console must not loop through the exit confirmation.
+        exit(0);
+    }
+    $input = trim($line);
 
     if ($input === '0' || $input === '') {
         return null;
@@ -151,6 +161,38 @@ function confirm(string $message): bool
     echo "{$message} (y/N): ";
     $input = strtolower(trim(fgets(STDIN)));
     return $input === 'y' || $input === 'yes';
+}
+
+/** The local watchdog owns expiry even if this terminal disconnects. */
+function applyConsoleConfig(RunningConfig $candidate): bool
+{
+    try {
+        $service = new ApplyService();
+        $result = $service->apply($candidate);
+        if ($result['success'] && $result['requiresCountdown']) {
+            showInfo($result['message']);
+            echo "Keep these settings? (y/N): ";
+            $input = [STDIN];
+            $write = $except = null;
+            $ready = stream_select($input, $write, $except, $result['timeout']);
+            $answer = $ready === 1 ? strtolower(trim((string)fgets(STDIN))) : '';
+            $keep = in_array($answer, ['y', 'yes'], true);
+            $result = $keep ? $service->confirm($result['transaction']) : $service->cancel($result['transaction']);
+            if (!$keep && $result['success']) {
+                showInfo($result['message']);
+                return false;
+            }
+        }
+        if (!$result['success']) {
+            showError($result['message']);
+            return false;
+        }
+        showSuccess($result['message']);
+        return true;
+    } catch (Throwable $error) {
+        showError($error->getMessage());
+        return false;
+    }
 }
 
 // Run main menu

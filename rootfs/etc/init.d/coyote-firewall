@@ -28,8 +28,8 @@ start() {
     # Ensure state directory exists with proper permissions
     # Web admin (lighttpd) needs write access for applying config changes
     mkdir -p /var/lib/coyote/firewall
-    chown root:users /var/lib/coyote/firewall
-    chmod 775 /var/lib/coyote/firewall
+    chown root:lighttpd /var/lib/coyote/firewall
+    chmod 770 /var/lib/coyote/firewall
 
     # Apply firewall configuration
     /opt/coyote/bin/firewall-apply start

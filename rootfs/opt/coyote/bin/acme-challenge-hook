@@ -1,12 +1,13 @@
 #!/bin/sh
 # uacme HTTP-01 challenge hook for Coyote Linux
 
+/usr/bin/php -r 'require "/opt/coyote/lib/autoload.php"; exit(Coyote\Certificate\AcmeService::AVAILABLE ? 0 : 1);' || exit 1
+
 CHALLENGE_DIR="/tmp/acme-challenge"
 
 # uacme calls hook with: method type ident token auth
 METHOD="$1"
 TYPE="$2"
-IDENT="$3"
 TOKEN="$4"
 AUTH="$5"
 

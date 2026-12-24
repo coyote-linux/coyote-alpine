@@ -3,6 +3,7 @@
 namespace Coyote\WebAdmin\Controller;
 
 use Coyote\System\Network;
+use Coyote\System\Subsystem\NetworkSubsystem;
 use Coyote\WebAdmin\Service\ConfigService;
 use Coyote\WebAdmin\Service\ApplyService;
 
@@ -56,6 +57,7 @@ class NetworkController extends BaseController
                 'mac' => $sysIface['mac'] ?? '',
                 'state' => $sysIface['state'] ?? 'down',
                 'ipv4' => $sysIface['ipv4'] ?? [],
+                'ipv6' => $sysIface['ipv6'] ?? [],
                 'mtu' => $sysIface['mtu'] ?? 1500,
                 'stats' => $sysIface['stats'] ?? ['rx_bytes' => 0, 'tx_bytes' => 0],
                 'configured' => $ifaceConfig !== null,
@@ -183,7 +185,7 @@ class NetworkController extends BaseController
         $type = $this->post('type', 'disabled');
         $enabled = $this->post('enabled', '') === '1';
         $mtu = (int) $this->post('mtu', '1500');
-        $macOverride = trim($this->post('mac_override', ''));
+        $macOverride = str_replace('-', ':', trim($this->post('mac_override', '')));
 
         // Static IP fields
         $primaryAddress = trim($this->post('address', ''));
@@ -202,7 +204,9 @@ class NetworkController extends BaseController
         // Validation
         $errors = [];
 
-        if (!in_array($type, ['static', 'dhcp', 'pppoe', 'bridge', 'disabled'], true)) {
+        if ($type === 'bridge') {
+            $errors[] = 'Bridge membership is unavailable in this release. Choose another interface type';
+        } elseif (!in_array($type, ['static', 'dhcp', 'pppoe', 'disabled'], true)) {
             $errors[] = 'Invalid configuration type';
         }
 
@@ -220,14 +224,14 @@ class NetworkController extends BaseController
         if ($type === 'static') {
             if (empty($primaryAddress)) {
                 $errors[] = 'Primary IP address is required for static configuration';
-            } elseif (!$this->isValidCidr($primaryAddress)) {
+            } elseif (!NetworkSubsystem::validCidr($primaryAddress)) {
                 $errors[] = 'Invalid primary IP address format. Use CIDR notation (e.g., 192.168.1.1/24)';
             }
 
             // Validate secondary addresses
             foreach ($secondaryAddresses as $addr) {
                 $addr = trim($addr);
-                if (!empty($addr) && !$this->isValidCidr($addr)) {
+                if (!empty($addr) && !NetworkSubsystem::validCidr($addr)) {
                     $errors[] = "Invalid secondary IP address: {$addr}";
                 }
             }
@@ -322,7 +326,8 @@ class NetworkController extends BaseController
         $found = false;
         foreach ($interfaces as $i => $iface) {
             if (($iface['name'] ?? '') === $ifaceName) {
-                $interfaces[$i] = $newIfaceConfig;
+                // Firewall role and alias bindings are not editable on this form.
+                $interfaces[$i] = $newIfaceConfig + array_intersect_key($iface, ['role' => true, 'alias' => true]);
                 $found = true;
                 break;
             }
@@ -392,28 +397,6 @@ class NetworkController extends BaseController
     }
 
     /**
-     * Validate CIDR notation (e.g., 192.168.1.1/24).
-     */
-    private function isValidCidr(string $cidr): bool
-    {
-        if (strpos($cidr, '/') === false) {
-            return false;
-        }
-
-        [$ip, $prefix] = explode('/', $cidr, 2);
-
-        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-            return false;
-        }
-
-        if (!is_numeric($prefix) || $prefix < 0 || $prefix > 32) {
-            return false;
-        }
-
-        return true;
-    }
-
-    /**
      * Validate MAC address format.
      */
     private function isValidMac(string $mac): bool
@@ -439,6 +422,14 @@ class NetworkController extends BaseController
             }
         }
 
+        // Preserve a device binding even if the device is currently absent.
+        foreach ($routes as $route) {
+            $name = $route['interface'] ?? $route['device'] ?? '';
+            if ($name !== '' && !in_array($name, $interfaceNames, true)) {
+                $interfaceNames[] = $name;
+            }
+        }
+
         $this->render('pages/network/routes', [
             'page' => 'network',
             'title' => 'Static Routes',
@@ -452,127 +443,59 @@ class NetworkController extends BaseController
      */
     public function saveRoutes(array $params = []): void
     {
-        $destinations = $this->post('destination', []);
-        $gateways = $this->post('gateway', []);
-        $metrics = $this->post('metric', []);
-        $devices = $this->post('device', []);
-
-        $errors = [];
+        $config = $this->configService->getWorkingConfig();
+        $existing = $config->get('network.routes', []);
+        $input = $this->getPostData();
         $routes = [];
 
-        if (!is_array($destinations)) {
-            $destinations = [];
-        }
-        if (!is_array($gateways)) {
-            $gateways = [];
-        }
-        if (!is_array($metrics)) {
-            $metrics = [];
-        }
-        if (!is_array($devices)) {
-            $devices = [];
-        }
-
-        $count = max(count($destinations), count($gateways), count($metrics), count($devices));
-
-        for ($i = 0; $i < $count; $i++) {
-            $dest = trim($destinations[$i] ?? '');
-            $gw = trim($gateways[$i] ?? '');
-            $metric = trim($metrics[$i] ?? '');
-            $device = trim($devices[$i] ?? '');
-
-            // Skip empty rows
-            if (empty($dest) && empty($gw)) {
-                continue;
+        try {
+            $count = is_array($input['destination'] ?? null) ? count($input['destination']) : 0;
+            if (!$count || $count < count($existing) || !is_array($input['delete'] ?? [])
+                || ($input['row_count'] ?? (string)$count) !== (string)$count) {
+                throw new \InvalidArgumentException('Incomplete route form. Reload and try again.');
+            }
+            // A missing column or truncated POST must never delete working routes.
+            foreach (['destination', 'gateway', 'device', 'metric'] as $field) {
+                $column = $input[$field] ?? null;
+                if (!is_array($column) || !array_is_list($column) || count($column) !== $count
+                    || count(array_filter($column, 'is_string')) !== $count) {
+                    throw new \InvalidArgumentException('Incomplete route form. Reload and try again.');
+                }
             }
 
-            // Validate destination (CIDR notation required)
-            if (empty($dest)) {
-                $errors[] = "Row " . ($i + 1) . ": Destination is required";
-                continue;
-            }
-
-            if (!$this->isValidCidr($dest) && !$this->isValidCidrV6($dest)) {
-                $errors[] = "Row " . ($i + 1) . ": Invalid destination CIDR: $dest";
-                continue;
-            }
-
-            // Validate gateway (IP address required)
-            if (empty($gw)) {
-                $errors[] = "Row " . ($i + 1) . ": Gateway is required";
-                continue;
-            }
-
-            if (!filter_var($gw, FILTER_VALIDATE_IP)) {
-                $errors[] = "Row " . ($i + 1) . ": Invalid gateway IP: $gw";
-                continue;
-            }
-
-            // Validate metric (optional, 1-1000)
-            if (!empty($metric)) {
-                if (!is_numeric($metric) || $metric < 1 || $metric > 1000) {
-                    $errors[] = "Row " . ($i + 1) . ": Metric must be between 1 and 1000";
+            for ($i = 0; $i < $count; ++$i) {
+                if (isset($existing[$i]) && ($input['delete'][$i] ?? '') === '1') {
                     continue;
                 }
-                $metric = (int)$metric;
-            } else {
-                $metric = null;
+                $destination = trim($input['destination'][$i]);
+                $gateway = trim($input['gateway'][$i]);
+                $device = trim($input['device'][$i]);
+                $metric = trim($input['metric'][$i]);
+                if (!isset($existing[$i]) && $destination === '' && $gateway === '' && $device === '' && $metric === '') {
+                    continue;
+                }
+                $route = NetworkSubsystem::parseRoute($destination, $gateway, $device, $metric);
+                // A plain resave of an installer route must not cycle the live gateway.
+                $old = $existing[$i] ?? [];
+                $unchanged = ($old['destination'] ?? '') === $destination
+                    && ($old['gateway'] ?? '') === $gateway
+                    && ($old['interface'] ?? $old['device'] ?? '') === $device
+                    && (string)($old['metric'] ?? '') === $metric;
+                $routes[] = $unchanged ? $old : $route;
             }
-
-            // Detect address family from destination
-            $family = 'ipv4';
-            if (strpos($dest, ':') !== false) {
-                $family = 'ipv6';
-            }
-
-            $route = [
-                'destination' => $dest,
-                'gateway' => $gw,
-                'interface' => $device ?: null,
-                'metric' => $metric,
-                'family' => $family,
-            ];
-
-            $routes[] = $route;
-        }
-
-        if (!empty($errors)) {
-            $this->flash('error', implode('. ', $errors));
+        } catch (\InvalidArgumentException $error) {
+            $this->flash('error', (isset($i) ? 'Row ' . ($i + 1) . ': ' : '') . $error->getMessage());
             $this->redirect('/network/routes');
             return;
         }
 
-        $config = $this->configService->getWorkingConfig();
         $config->set('network.routes', $routes);
-
         if ($this->configService->saveWorkingConfig($config)) {
             $this->flash('success', 'Static routes saved. Click "Apply Configuration" to activate changes.');
         } else {
-            $this->flash('error', 'Failed to save configuration');
+            $this->flash('error', $this->configService->getLastError() ?: 'Failed to save configuration');
         }
 
         $this->redirect('/network/routes');
-    }
-
-    /**
-     * Validate IPv6 CIDR notation.
-     */
-    private function isValidCidrV6(string $cidr): bool
-    {
-        if (strpos($cidr, '/') === false) {
-            return false;
-        }
-
-        [$ip, $prefix] = explode('/', $cidr, 2);
-
-        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-            return false;
-        }
-
-        if (!is_numeric($prefix) || $prefix < 0 || $prefix > 128) {
-            return false;
-        }
-
-        return true;
     }
 }

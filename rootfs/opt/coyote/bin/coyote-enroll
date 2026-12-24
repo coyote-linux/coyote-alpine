@@ -1,0 +1,13 @@
+#!/usr/bin/php
+<?php
+
+require_once '/opt/coyote/lib/autoload.php';
+
+use Coyote\System\ConsoleCredentials;
+
+try {
+    ConsoleCredentials::firstBoot();
+} catch (Throwable $e) {
+    fwrite(STDERR, "Local credential setup failed. " . $e->getMessage() . "\n");
+    exit(1);
+}

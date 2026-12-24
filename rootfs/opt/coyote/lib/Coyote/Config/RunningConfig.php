@@ -178,6 +178,25 @@ class RunningConfig
         return $this->data;
     }
 
+    /** Return an inspection copy. Backups must use the full configuration. */
+    public function redacted(): array
+    {
+        return self::redactValues($this->data);
+    }
+
+    private static function redactValues(array $values): array
+    {
+        foreach ($values as $key => $value) {
+            if (preg_match('/password|passwd|passphrase|secret|private|preshared|psk|token|credential|community|key$|tls_auth/i', (string)$key)
+                || (is_string($value) && str_contains($value, 'PRIVATE KEY-----'))) {
+                $values[$key] = '[REDACTED]';
+            } elseif (is_array($value)) {
+                $values[$key] = self::redactValues($value);
+            }
+        }
+        return $values;
+    }
+
     /**
      * Merge additional configuration data.
      *

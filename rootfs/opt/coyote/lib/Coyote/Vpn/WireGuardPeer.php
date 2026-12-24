@@ -94,26 +94,12 @@ class WireGuardPeer
 
     public function validate(): array
     {
-        $errors = [];
-
-        if (trim((string)$this->config['name']) === '') {
-            $errors[] = 'Peer name is required';
+        try {
+            VpnValidator::peer($this->config);
+            return [];
+        } catch (\InvalidArgumentException $e) {
+            return [$e->getMessage()];
         }
-
-        if (trim((string)$this->config['public_key']) === '') {
-            $errors[] = 'Peer public key is required';
-        }
-
-        if (trim((string)$this->config['allowed_ips']) === '') {
-            $errors[] = 'Allowed IPs is required';
-        }
-
-        $keepalive = (int)$this->config['persistent_keepalive'];
-        if ($keepalive < 0 || $keepalive > 65535) {
-            $errors[] = 'Persistent keepalive must be between 0 and 65535';
-        }
-
-        return $errors;
     }
 
     public function generateClientConfig(
@@ -122,9 +108,21 @@ class WireGuardPeer
         int $serverPort,
         string $dns = ''
     ): string {
-        $privateKey = trim((string)($this->config['private_key'] ?? ''));
+        VpnValidator::peer($this->config);
+        $privateKey = $this->config['private_key'] ?? '';
         if ($privateKey === '') {
-            $privateKey = '<client_private_key>';
+            throw new \InvalidArgumentException('This peer manages its own private key');
+        }
+        VpnValidator::peer([
+            'public_key' => $serverPublicKey, 'endpoint' => $serverEndpoint . ':' . $serverPort,
+            'allowed_ips' => '0.0.0.0/0, ::/0',
+        ]);
+        if ($dns !== '') {
+            foreach (explode(',', $dns) as $ip) {
+                if (preg_match('/[\x00-\x1f\x7f]/', $ip) || !filter_var(trim($ip), FILTER_VALIDATE_IP)) {
+                    throw new \InvalidArgumentException('Invalid WireGuard client DNS');
+                }
+            }
         }
 
         $lines = [

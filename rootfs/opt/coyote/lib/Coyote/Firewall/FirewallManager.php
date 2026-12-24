@@ -2,6 +2,7 @@
 
 namespace Coyote\Firewall;
 
+use Coyote\Config\ConfigManager;
 use Coyote\Util\Logger;
 
 /**
@@ -85,9 +86,13 @@ class FirewallManager
         $this->currentRuleset = $this->stateDir . '/current.nft';
         $this->previousRuleset = $this->stateDir . '/previous.nft';
 
-        // Ensure state directory exists
-        if (!is_dir($this->stateDir)) {
-            mkdir($this->stateDir, 0750, true);
+    }
+
+    /** Check the complete ruleset with nft before any subsystem is applied. */
+    public function validateRuleset(array $config): void
+    {
+        if (!$this->nftables->submitRuleset($this->buildRuleset($config), true)) {
+            throw new \RuntimeException('Ruleset validation failed: ' . $this->nftables->getLastError());
         }
     }
 
@@ -108,50 +113,48 @@ class FirewallManager
             return $this->nftables->flush();
         }
 
+        if (!is_dir($this->stateDir) && !mkdir($this->stateDir, 0750, true)) {
+            $this->lastError = 'Cannot create firewall state directory';
+            return false;
+        }
         $this->logger->info('Building nftables ruleset');
 
         // Build the complete ruleset
         $ruleset = $this->buildRuleset($config);
 
-        // Write to temporary file
-        $tempFile = $this->stateDir . '/pending.nft';
-        if (file_put_contents($tempFile, $ruleset) === false) {
-            $this->lastError = 'Failed to write ruleset to temp file';
-            $this->logger->error('Failed to write ruleset to temp file');
-            return false;
-        }
-
-        // Validate the ruleset
-        if (!$this->nftables->validateRuleset($tempFile)) {
+        // Validate and apply exactly the same bytes even if another caller
+        // changes the web-writable firewall state directory during Apply.
+        if (!$this->nftables->submitRuleset($ruleset, true)) {
             $validationError = $this->nftables->getLastError();
             $this->lastError = $validationError !== ''
                 ? "Ruleset validation failed: {$validationError}"
                 : 'Ruleset validation failed';
             $this->logger->error($this->lastError);
-            unlink($tempFile);
             return false;
         }
 
         // Save current ruleset for rollback
-        if (file_exists($this->currentRuleset)) {
-            $this->nftables->saveRuleset($this->previousRuleset);
+        if (file_exists($this->currentRuleset) && !$this->nftables->saveRuleset($this->previousRuleset)) {
+            $this->lastError = 'Failed to save the current firewall rules for rollback';
+            $this->logger->error($this->lastError);
+            return false;
         }
 
         // Apply atomically
-        if (!$this->nftables->loadRuleset($tempFile)) {
+        if (!$this->nftables->submitRuleset($ruleset)) {
             $loadError = $this->nftables->getLastError();
             $this->lastError = $loadError !== ''
                 ? "Failed to apply ruleset: {$loadError}"
                 : 'Failed to apply ruleset';
             $this->logger->error($this->lastError);
-            unlink($tempFile);
             return false;
         }
 
         // Save as current
-        if (!rename($tempFile, $this->currentRuleset)) {
-            $this->lastError = 'Failed to move pending ruleset into current state file';
-            $this->logger->warning($this->lastError);
+        if (!$this->nftables->writeRuleset($this->currentRuleset, $ruleset)) {
+            $this->lastError = 'Failed to write the current firewall state file';
+            $this->logger->error($this->lastError);
+            return false;
         }
 
         $this->logger->info('Firewall configuration applied successfully');
@@ -595,15 +598,41 @@ class FirewallManager
      */
     public function getStatus(): array
     {
+        try {
+            $running = (new ConfigManager())->loadRunning();
+        } catch (\RuntimeException $e) {
+            $running = null;
+        }
+        $configured = $running?->get('firewall.enabled', true);
+        $policy = $running?->get('firewall.default_policy', 'drop');
+        $live = $this->nftables->getRulesetStatus();
+        $active = $live['active'] ?? null;
+        $state = match (true) {
+            $active === null, $configured === null => 'unavailable',
+            $configured !== $active => 'failed',
+            !$configured => 'disabled',
+            $live['policies']['input'] !== $policy, $live['policies']['forward'] !== $policy => 'failed',
+            default => 'active',
+        };
+
+        if ($running) {
+            $network = $running->get('network', []);
+            $this->configureUpnp($running->get('services', []), $network);
+            $this->qosManager->loadConfig($running->get('firewall.qos', []), $network);
+        }
         return [
-            'enabled' => $this->enabled,
+            'state' => $state,
+            'configured' => $configured,
+            'configured_policy' => $policy,
+            'enabled' => $active,
+            'active' => $active,
             'backend' => 'nftables',
             'version' => $this->nftables->getVersion(),
-            'counters' => $this->nftables->getCounters(),
-            'connections' => [
-                'count' => $this->nftables->getConnectionCount(),
-                'max' => $this->nftables->getConnectionMax(),
-            ],
+            'connections' => $this->getActiveConnections(),
+            'policies' => $live['policies'] ?? null,
+            'object_counts' => $live['object_counts'] ?? null,
+            'counters' => $live['counters'] ?? null,
+            'nat' => $live['nat'] ?? null,
         ];
     }
 

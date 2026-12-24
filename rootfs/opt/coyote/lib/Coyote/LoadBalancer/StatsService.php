@@ -219,10 +219,9 @@ class StatsService
         }
 
         $stats = $this->fetchStats();
-        if ($stats !== null) {
-            $this->cache = $stats;
-            $this->cacheTime = time();
-        }
+        // Never present a stale successful sample as live after a failed read.
+        $this->cache = $stats ?? [];
+        $this->cacheTime = time();
     }
 
     /**
@@ -241,16 +240,20 @@ class StatsService
             return null;
         }
 
-        fwrite($socket, "show stat\n");
-
-        $response = '';
-        while (!feof($socket)) {
-            $response .= fgets($socket, 8192);
+        try {
+            stream_set_timeout($socket, 2);
+            $request = "show stat\n";
+            if (@fwrite($socket, $request) !== strlen($request)) {
+                return null;
+            }
+            $response = stream_get_contents($socket, 8 * 1024 * 1024);
+            if ($response === false || !feof($socket) || stream_get_meta_data($socket)['timed_out']) {
+                return null;
+            }
+            return $this->parseStats($response);
+        } finally {
+            fclose($socket);
         }
-
-        fclose($socket);
-
-        return $this->parseStats($response);
     }
 
     /**
@@ -268,7 +271,11 @@ class StatsService
 
         // First line is headers (prefixed with #)
         $headerLine = ltrim($lines[0], '# ');
-        $headers = str_getcsv($headerLine);
+        $headers = str_getcsv($headerLine, ',', '"', '');
+
+        if (array_diff(['pxname', 'svname', 'status', 'scur', 'stot'], $headers)) {
+            return [];
+        }
 
         $stats = [];
         for ($i = 1; $i < count($lines); $i++) {
@@ -276,7 +283,7 @@ class StatsService
                 continue;
             }
 
-            $values = str_getcsv($lines[$i]);
+            $values = str_getcsv($lines[$i], ',', '"', '');
             if (count($values) !== count($headers)) {
                 continue;
             }

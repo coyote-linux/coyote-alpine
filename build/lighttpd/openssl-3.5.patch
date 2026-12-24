@@ -1,0 +1,11 @@
+OpenSSL encodes its version as 0xMNN00PP0L. Match the supported 3.5
+series without testing the patch number or pre-release status.
+
+--- a/src/mod_openssl.c
++++ b/src/mod_openssl.c
+@@ -4456,4 +4456,4 @@
+   #if OPENSSL_VERSION_NUMBER < 0x40000000L \
+-   && OPENSSL_VERSION_NUMBER != 0x30500000L \
++   && (OPENSSL_VERSION_NUMBER & 0xfff00000L) != 0x30500000L \
+    && !defined(BORINGSSL_API_VERSION) \
+    && !defined(LIBRESSL_VERSION_NUMBER)

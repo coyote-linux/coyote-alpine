@@ -12,4 +12,4 @@
 */5	*	*	*	*	/usr/bin/env LANG=C /usr/bin/mrtg /etc/mrtg/mrtg.cfg --logging /var/log/mrtg.log 2>&1; /opt/coyote/bin/mrtg-graphs >/dev/null 2>&1
 
 # DHCP lease persistence - copy leases to config partition when changed
-* * * * *	/opt/coyote/bin/dhcp-lease-sync >/dev/null 2>&1
+* * * * *	/opt/coyote/bin/dhcp-lease-sync || logger -p daemon.err -t coyote-dhcp "Lease sync failed"

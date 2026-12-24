@@ -15,11 +15,12 @@ Rootless build orchestration for rootfs, firmware squashfs, initramfs, ISO, USB 
 | Rootfs assembly | `mkrootfs.sh` | uses `apk --usermode`, creates runlevel links |
 | Firmware image | `mksquashfs.sh` | squashfs wrapper |
 | Update archive | `mkupdate.sh` | firmware/kernel/initramfs bundle |
-| ISO/USB media | `mkiso.sh`, `mkinstaller.sh` | copy sidecars when present |
+| ISO/USB media | `mkiso.sh`, `mkinstaller.sh` | require signed boot sets and sidecars |
 
 ## CONVENTIONS
 
 - Run build targets from `coyote-alpine/build/` only.
+- `kernel-version.conf` is the single source of truth for the custom kernel version; the Makefile includes it and every kernel-aware script sources it. Never hardcode a kernel version elsewhere.
 - `make firmware` increments `.build-number`; use `NO_BUMP=1` or `./build.sh -n` for rebuilds without bumping.
 - `.local-config` is local-only; `.local-config.example` documents mirror/signing variables.
 - `mkrootfs.sh` is source of truth for generated OpenRC runlevel symlinks.
@@ -28,6 +29,7 @@ Rootless build orchestration for rootfs, firmware squashfs, initramfs, ISO, USB 
 ## ANTI-PATTERNS
 
 - Do not add root-only build steps; the design expects rootless builds.
+- Do not add a `KERNEL_VERSION` fallback default to a script; source `kernel-version.conf` instead. Per-script defaults are what let the version drift.
 - Do not hardcode local signing keys or mirrors into tracked scripts.
 - Do not update `rootfs/etc/runlevels/*` without also checking `mkrootfs.sh` generation.
 - Do not rely on `make lint` exit status alone; inspect shellcheck/php output.

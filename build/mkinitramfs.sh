@@ -24,7 +24,18 @@ ALPINE_VERSION="3.23"
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine"
 ARCH="x86_64"
 
-KERNEL_VERSION="${KERNEL_VERSION:-7.0.3}"
+# Source local config if it exists (can override ALPINE_MIRROR, etc.)
+# This file is gitignored and used for local development settings
+if [ -f "${SCRIPT_DIR}/.local-config" ]; then
+    echo "Loading local config from ${SCRIPT_DIR}/.local-config"
+    source "${SCRIPT_DIR}/.local-config"
+fi
+
+# Kernel version: single source of truth, shared with the Makefile and the
+# other kernel-aware build scripts. Override with KERNEL_VERSION in the env.
+source "${SCRIPT_DIR}/kernel-version.conf"
+KERNEL_VERSION="${KERNEL_VERSION:-$DEFAULT_KERNEL_VERSION}"
+
 CUSTOM_KERNEL_ROOT="${SCRIPT_DIR}/../kernel"
 REQUIRE_CUSTOM_KERNEL="${REQUIRE_CUSTOM_KERNEL:-auto}"
 CUSTOM_KERNEL_ARCHIVE="${CUSTOM_KERNEL_ROOT}/output/kernel-${KERNEL_VERSION}.tar.gz"
@@ -313,7 +324,7 @@ build_initramfs() {
     chmod +x "${INITRAMFS_BUILD}/bin/busybox"
 
     # Create busybox symlinks
-    local applets="sh ash basename cat chmod chown cp cut dd df dirname dmesg echo env expr find grep gzip gunzip head kill ln ls mkdir mknod modprobe mount mv ping ps pwd rm rmdir sed sh sleep sort switch_root sync tail tar touch tr umount uname vi wc xargs blkid"
+    local applets="sh ash basename cat chmod chown cp cut dd df dirname dmesg echo env expr find grep gzip gunzip head kill ln ls mkdir mknod modprobe mount mountpoint mv ping ps pwd rm rmdir sed sha256sum sh sleep sort switch_root sync tail tar touch tr umount uname vi wc xargs blkid"
     for applet in $applets; do
         ln -sf busybox "${INITRAMFS_BUILD}/bin/${applet}"
     done
@@ -337,6 +348,7 @@ build_initramfs() {
     mkdir -p "${INITRAMFS_BUILD}/recovery"
     cp "${INITRAMFS_SRC}/recovery/"*.sh "${INITRAMFS_BUILD}/recovery/"
     chmod +x "${INITRAMFS_BUILD}/recovery/"*.sh
+    install -m 600 "$SCRIPT_DIR/../rootfs/opt/coyote/defaults/system.json" "$INITRAMFS_BUILD/recovery/defaults.json"
 
     # Copy kernel modules needed for boot (if available)
     if [ -n "$CUSTOM_KERNEL_MODULES_DIR" ] && [ -d "$CUSTOM_KERNEL_MODULES_DIR" ]; then
@@ -450,29 +462,16 @@ build_initramfs() {
     echo "root:x:0:0:root:/:/bin/sh" > "${INITRAMFS_BUILD}/etc/passwd"
     echo "root:x:0:" > "${INITRAMFS_BUILD}/etc/group"
 
-    # Copy openssl for signature verification
+    # Verification is mandatory, including on installer media.
     local openssl_cache="${CACHE_DIR}/openssl"
-    if [ -d "$openssl_cache" ] && [ -x "${openssl_cache}/usr/bin/openssl" ]; then
-        echo "Including openssl for signature verification..."
-        cp -a "${openssl_cache}/usr/bin/openssl" "${INITRAMFS_BUILD}/bin/"
-        cp -a "${openssl_cache}/lib/"* "${INITRAMFS_BUILD}/lib/" 2>/dev/null || true
-        mkdir -p "${INITRAMFS_BUILD}/usr/lib"
-        cp -a "${openssl_cache}/usr/lib/"* "${INITRAMFS_BUILD}/usr/lib/" 2>/dev/null || true
-    else
-        echo "Warning: openssl not available, signature verification disabled"
-    fi
-
-    # Copy verify-signature script
-    if [ -f "${INITRAMFS_SRC}/bin/verify-signature" ]; then
-        cp "${INITRAMFS_SRC}/bin/verify-signature" "${INITRAMFS_BUILD}/bin/"
-        chmod +x "${INITRAMFS_BUILD}/bin/verify-signature"
-    fi
-
-    # Copy firmware signing public key
-    if [ -d "${INITRAMFS_SRC}/etc/coyote/keys" ]; then
-        mkdir -p "${INITRAMFS_BUILD}/etc/coyote/keys"
-        cp "${INITRAMFS_SRC}/etc/coyote/keys/"* "${INITRAMFS_BUILD}/etc/coyote/keys/" 2>/dev/null || true
-    fi
+    local main_initramfs="${SCRIPT_DIR}/../initramfs"
+    mkdir -p "${INITRAMFS_BUILD}/usr/lib" "${INITRAMFS_BUILD}/etc/coyote/keys"
+    cp -a "${openssl_cache}/usr/bin/openssl" "${INITRAMFS_BUILD}/bin/"
+    cp -a "${openssl_cache}/lib/"* "${INITRAMFS_BUILD}/lib/"
+    cp -a "${openssl_cache}/usr/lib/"* "${INITRAMFS_BUILD}/usr/lib/"
+    install -m 755 "${main_initramfs}/bin/"verify-{artifact,signature} "${INITRAMFS_BUILD}/bin/"
+    install -m 644 "${main_initramfs}/etc/coyote/keys/firmware-signing.pub" "${INITRAMFS_BUILD}/etc/coyote/keys/"
+    install -m 644 "${main_initramfs}/lib/firmware.sh" "${INITRAMFS_BUILD}/lib/"
 
     # Create the cpio archive
     echo "Creating initramfs archive..."
@@ -486,11 +485,6 @@ build_initramfs() {
 create_boot_sidecars() {
     sha256sum "${BUILD_DIR}/vmlinuz" > "${BUILD_DIR}/vmlinuz.sha256"
     sha256sum "${BUILD_DIR}/initramfs.cpio.gz" > "${BUILD_DIR}/initramfs.cpio.gz.sha256"
-
-    if [ -f "${SCRIPT_DIR}/.local-config" ]; then
-        # shellcheck source=/dev/null
-        source "${SCRIPT_DIR}/.local-config"
-    fi
 
     if [ -n "${COYOTE_SIGNING_KEY:-}" ] && [ -f "${COYOTE_SIGNING_KEY}" ]; then
         echo "Signing boot artifacts..."

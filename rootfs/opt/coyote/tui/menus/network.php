@@ -4,6 +4,7 @@
  */
 
 use Coyote\System\Network;
+use Coyote\System\Subsystem\NetworkSubsystem;
 use Coyote\Config\ConfigManager;
 
 /**
@@ -48,21 +49,15 @@ function networkMenu(): void
 function configureInterfaces(): void
 {
     $network = new Network();
-    $interfaces = $network->getInterfaces();
-    $configured = getConfiguredInterfaceMap();
-
-    clearScreen();
-    showHeader();
-    echo "Network Interfaces\n\n";
-
-    // Build menu from interfaces
-    $items = [];
-    foreach ($interfaces as $name => $info) {
-        $state = $info['state'] ?? 'unknown';
-        $items[$name] = ['label' => buildInterfaceSummary($name, $info, $configured[$name] ?? null, $state)];
-    }
-
     while (true) {
+        $interfaces = $network->getInterfaces();
+        unset($interfaces['lo']);
+        $configured = getConfiguredInterfaceMap();
+        $items = [];
+        foreach ($interfaces as $name => $info) {
+            $state = $info['state'] ?? 'unknown';
+            $items[$name] = ['label' => buildInterfaceSummary($name, $info, $configured[$name] ?? null, $state)];
+        }
         $choice = showMenu($items, 'Select Interface to Configure');
 
         if ($choice === null) {
@@ -120,8 +115,7 @@ function configureInterface(string $name, array $current, ?array $configured = n
     }
 
     $configManager = new ConfigManager();
-    $configManager->load();
-    $config = $configManager->getRunningConfig();
+    $config = $configManager->loadRunning() ?? $configManager->readPersistent();
 
     // Get existing interfaces array
     $interfaces = $config->get('network.interfaces', []);
@@ -144,44 +138,51 @@ function configureInterface(string $name, array $current, ?array $configured = n
                 'type' => 'dhcp',
                 'enabled' => true,
             ];
-            showSuccess("Interface {$name} set to DHCP");
             break;
 
         case 'static':
-            $address = prompt('IP Address (CIDR notation)', '192.168.1.1/24');
-            $gateway = prompt('Gateway (optional)');
+            $address = prompt('Primary IP address (CIDR)', $currentAddresses[0] ?? '192.168.1.1/24');
+            if (!NetworkSubsystem::validCidr($address)) {
+                showError('Enter an IPv4 or IPv6 address with a valid prefix length.');
+                waitForEnter();
+                return;
+            }
+            $gateway = prompt('Default gateway (blank keeps routes unchanged)');
 
             $ifConfig = [
                 'name' => $name,
                 'type' => 'static',
                 'enabled' => true,
-                'addresses' => [$address],
+                'addresses' => [$address, ...array_slice($currentAddresses, 1)],
+                'vlans' => $configured['vlans'] ?? [],
             ];
 
-            // Add route for gateway if specified
-            if ($gateway) {
+            // An IPv6 gateway must never overwrite this interface's IPv4 default.
+            if ($gateway !== '') {
+                try {
+                    $default = NetworkSubsystem::parseRoute('default', $gateway, $name, '');
+                } catch (InvalidArgumentException $error) {
+                    showError($error->getMessage());
+                    waitForEnter();
+                    return;
+                }
                 $routes = $config->get('network.routes', []);
-                // Check if default route already exists for this interface
-                $routeExists = false;
+                $index = count($routes);
                 foreach ($routes as $i => $route) {
-                    if (($route['destination'] ?? '') === 'default' &&
-                        ($route['interface'] ?? '') === $name) {
-                        $routes[$i]['gateway'] = $gateway;
-                        $routeExists = true;
+                    $destination = $route['destination'];
+                    $ipv6 = str_contains($destination, ':') || str_contains($route['gateway'] ?? '', ':')
+                        || ($destination === 'default' && empty($route['gateway']) && ($route['family'] ?? '') === 'ipv6');
+                    if (in_array($destination, ['default', '0.0.0.0/0', '::/0'], true)
+                        && ($route['interface'] ?? $route['device'] ?? '') === $name
+                        && $ipv6 === ($default['family'] === 'ipv6')) {
+                        $index = $i;
                         break;
                     }
                 }
-                if (!$routeExists) {
-                    $routes[] = [
-                        'destination' => 'default',
-                        'gateway' => $gateway,
-                        'interface' => $name,
-                    ];
-                }
+                $routes[$index] = $default + ($routes[$index] ?? []);
                 $config->set('network.routes', $routes);
             }
 
-            showSuccess("Interface {$name} configured with {$address}");
             break;
 
         case 'disable':
@@ -190,41 +191,23 @@ function configureInterface(string $name, array $current, ?array $configured = n
                 'type' => 'disabled',
                 'enabled' => false,
             ];
-            showSuccess("Interface {$name} disabled");
             break;
     }
 
     // Update or add interface config
     if ($ifConfig !== null) {
         if ($ifIndex !== null) {
-            $interfaces[$ifIndex] = $ifConfig;
+            $interfaces[$ifIndex] = $ifConfig + array_intersect_key($interfaces[$ifIndex], [
+                'role' => true, 'alias' => true, 'mtu' => true, 'mac_override' => true,
+            ]);
         } else {
             $interfaces[] = $ifConfig;
         }
         $config->set('network.interfaces', $interfaces);
     }
 
-    if (confirm('Apply changes now?')) {
-        // Save to running config before applying
-        $configManager->saveRunning();
-
-        // Apply the configuration from running-config
-        $runningConfigFile = '/tmp/running-config/system.json';
-        exec("COYOTE_CONFIG_FILE={$runningConfigFile} /opt/coyote/bin/apply-config 2>&1", $output, $ret);
-
-        if ($ret === 0) {
-            showSuccess("Changes applied");
-
-            if (confirm('Save changes permanently?')) {
-                if ($configManager->save()) {
-                    showSuccess("Configuration saved to disk");
-                } else {
-                    showError("Failed to save configuration to disk");
-                }
-            }
-        } else {
-            showError("Failed to apply configuration");
-        }
+    if (confirm('Apply and save these changes?')) {
+        applyConsoleConfig($config);
     }
 
     waitForEnter();
@@ -235,11 +218,84 @@ function configureInterface(string $name, array $current, ?array $configured = n
  */
 function configureRoutes(): void
 {
-    clearScreen();
-    showHeader();
-    echo "Static Routes\n\n";
-    showInfo("Route configuration not yet implemented in TUI.");
-    waitForEnter();
+    $manager = new ConfigManager();
+    while (true) {
+        // Re-read confirmed state after each apply, rejection or rollback.
+        $config = $manager->loadRunning() ?? $manager->readPersistent();
+        $routes = $config->get('network.routes', []);
+        $items = ['add' => ['label' => 'Add a route']];
+        foreach ($routes as $index => $route) {
+            $items["route-{$index}"] = ['label' => routeSummary($route)];
+        }
+        $choice = showMenu($items, 'Static Routes');
+        if ($choice === null) {
+            return;
+        }
+        if (!isset($items[$choice])) {
+            continue;
+        }
+
+        $index = $choice === 'add' ? count($routes) : (int)substr($choice, 6);
+        $route = $routes[$index] ?? [];
+        $action = $route ? showMenu([
+            'edit' => ['label' => 'Edit route'],
+            'delete' => ['label' => 'Delete route'],
+        ], routeSummary($route)) : 'add';
+
+        if ($action === 'delete') {
+            $question = 'Delete ' . routeSummary($route) . '?';
+            unset($routes[$index]);
+        } elseif ($action === 'edit' || $action === 'add') {
+            showInfo('Use default or a network with prefix length. Enter - to clear an optional field.');
+            showInfo('For an on-link route enter a device and no gateway. Use ::/0 for an on-link IPv6 default.');
+            $dest = $route['destination'] ?? '';
+            if ($dest === 'default' && empty($route['gateway']) && ($route['family'] ?? '') === 'ipv6') {
+                $dest = '::/0';
+            }
+            $destination = prompt('Destination (blank cancels a new route)', $dest);
+            if ($destination === '') {
+                continue;
+            }
+            $gateway = prompt('Gateway', $route['gateway'] ?? '');
+            $device = prompt('Device', $route['interface'] ?? $route['device'] ?? '');
+            $metric = prompt('Metric', (string)($route['metric'] ?? ''));
+            try {
+                $routes[$index] = NetworkSubsystem::parseRoute(
+                    $destination,
+                    $gateway === '-' ? '' : $gateway,
+                    $device === '-' ? '' : $device,
+                    $metric === '-' ? '' : $metric
+                );
+            } catch (InvalidArgumentException $error) {
+                showError($error->getMessage());
+                waitForEnter();
+                continue;
+            }
+            $question = 'Apply ' . routeSummary($routes[$index]) . '?';
+        } else {
+            continue;
+        }
+
+        if (confirm($question)) {
+            $config->set('network.routes', array_values($routes));
+            applyConsoleConfig($config);
+            waitForEnter();
+        }
+    }
+}
+
+function routeSummary(array $route): string
+{
+    $label = $route['destination'];
+    $label .= isset($route['gateway']) ? ' via ' . $route['gateway'] : ' on-link';
+    $device = $route['interface'] ?? $route['device'] ?? '';
+    if ($device !== '') {
+        $label .= ' dev ' . $device;
+    }
+    if (isset($route['metric'])) {
+        $label .= ' metric ' . $route['metric'];
+    }
+    return $label;
 }
 
 /**
@@ -252,57 +308,30 @@ function configureDns(): void
     echo "DNS Settings\n\n";
 
     $configManager = new ConfigManager();
-    $configManager->load();
-    $config = $configManager->getRunningConfig();
+    $config = $configManager->loadRunning() ?? $configManager->readPersistent();
 
-    // Support both array format and nested format for DNS
-    $currentDns = $config->get('network.dns', []);
-    if (is_array($currentDns) && !isset($currentDns['nameservers'])) {
-        // Flat array format
-        $current = $currentDns;
-    } else {
-        // Nested format with 'nameservers' key
-        $current = $currentDns['nameservers'] ?? $currentDns;
-    }
+    $current = $config->get('system.nameservers', []);
     if (!is_array($current)) {
         $current = [];
     }
 
     echo "Current nameservers: " . (empty($current) ? 'none' : implode(', ', $current)) . "\n\n";
 
-    $ns1 = prompt('Primary DNS', $current[0] ?? '8.8.8.8');
-    $ns2 = prompt('Secondary DNS (optional)', $current[1] ?? '');
-
-    $nameservers = [$ns1];
-    if ($ns2) {
-        $nameservers[] = $ns2;
+    showInfo('Enter - for the primary server to clear static DNS and use DHCP when available.');
+    $ns1 = prompt('Primary DNS', $current[0] ?? '');
+    $nameservers = [];
+    if ($ns1 !== '' && $ns1 !== '-') {
+        $nameservers[] = $ns1;
+        $ns2 = prompt('Secondary DNS (optional, - to clear)', $current[1] ?? '');
+        if ($ns2 !== '' && $ns2 !== '-') {
+            $nameservers[] = $ns2;
+        }
     }
 
-    // Use flat array format to match apply-config expectations
-    $config->set('network.dns', $nameservers);
-    showSuccess("DNS servers updated");
+    $config->set('system.nameservers', $nameservers);
 
-    if (confirm('Apply changes now?')) {
-        // Save to running config before applying
-        $configManager->saveRunning();
-
-        // Apply the configuration from running-config
-        $runningConfigFile = '/tmp/running-config/system.json';
-        exec("COYOTE_CONFIG_FILE={$runningConfigFile} /opt/coyote/bin/apply-config 2>&1", $output, $ret);
-
-        if ($ret === 0) {
-            showSuccess("Changes applied");
-
-            if (confirm('Save changes permanently?')) {
-                if ($configManager->save()) {
-                    showSuccess("Configuration saved to disk");
-                } else {
-                    showError("Failed to save configuration to disk");
-                }
-            }
-        } else {
-            showError("Failed to apply configuration");
-        }
+    if (confirm('Apply and save these changes?')) {
+        applyConsoleConfig($config);
     }
 
     waitForEnter();
@@ -324,33 +353,12 @@ function configureHostname(): void
 
     if ($hostname !== $current) {
         $configManager = new ConfigManager();
-        $configManager->load();
-        $config = $configManager->getRunningConfig();
+        $config = $configManager->loadRunning() ?? $configManager->readPersistent();
         $config->set('system.hostname', $hostname);
 
-        showSuccess("Hostname will be changed to: {$hostname}");
 
-        if (confirm('Apply changes now?')) {
-            // Save to running config before applying
-            $configManager->saveRunning();
-
-            // Apply the configuration from running-config
-            $runningConfigFile = '/tmp/running-config/system.json';
-            exec("COYOTE_CONFIG_FILE={$runningConfigFile} /opt/coyote/bin/apply-config 2>&1", $output, $ret);
-
-            if ($ret === 0) {
-                showSuccess("Changes applied");
-
-                if (confirm('Save changes permanently?')) {
-                    if ($configManager->save()) {
-                        showSuccess("Configuration saved to disk");
-                    } else {
-                        showError("Failed to save configuration to disk");
-                    }
-                }
-            } else {
-                showError("Failed to apply configuration");
-            }
+        if (confirm('Apply and save these changes?')) {
+            applyConsoleConfig($config);
         }
     }
 
@@ -360,11 +368,7 @@ function configureHostname(): void
 function getConfiguredInterfaceMap(): array
 {
     $configManager = new ConfigManager();
-    $runningConfig = $configManager->loadRunning();
-    if ($runningConfig === null) {
-        $configManager->load();
-        $runningConfig = $configManager->getRunningConfig();
-    }
+    $runningConfig = $configManager->loadRunning() ?? $configManager->readPersistent();
 
     if ($runningConfig === null) {
         return [];

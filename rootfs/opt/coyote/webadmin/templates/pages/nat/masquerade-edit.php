@@ -66,7 +66,7 @@ $id = $id ?? 'new';
             </div>
 
             <p class="text-muted" style="margin-top: 1rem;">
-                Changes are saved but not applied until you click "Apply Configuration" on the System page.
+                Save updates the shared draft. Choose Apply Configuration to activate it before rebooting.
             </p>
         </form>
     </div>

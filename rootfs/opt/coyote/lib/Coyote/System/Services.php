@@ -2,11 +2,27 @@
 
 namespace Coyote\System;
 
+use Coyote\Config\ConfigManager;
+use Coyote\Config\RunningConfig;
+use Coyote\LoadBalancer\HaproxyActivation;
+use Coyote\Vpn\VpnActivation;
+
 /**
  * System service management using OpenRC.
  */
 class Services
 {
+    /** An installed init script alone does not enable an optional component. */
+    public static function includedInBuild(string $service): bool
+    {
+        return match (true) {
+            $service === 'haproxy' => HaproxyActivation::available(),
+            $service === 'strongswan' => VpnActivation::available('ipsec'),
+            str_starts_with($service, 'openvpn.') || $service === 'openvpn' => VpnActivation::available('openvpn'),
+            default => true,
+        };
+    }
+
     /**
      * Start a service.
      *
@@ -15,9 +31,7 @@ class Services
      */
     public function start(string $service): bool
     {
-        $cmd = $this->getPrivilegedCommand('rc-service');
-        exec("{$cmd} " . escapeshellarg($service) . " start 2>&1", $output, $returnCode);
-        return $returnCode === 0;
+        return $this->control($service, 'start');
     }
 
     /**
@@ -28,9 +42,7 @@ class Services
      */
     public function stop(string $service): bool
     {
-        $cmd = $this->getPrivilegedCommand('rc-service');
-        exec("{$cmd} " . escapeshellarg($service) . " stop 2>&1", $output, $returnCode);
-        return $returnCode === 0;
+        return $this->control($service, 'stop');
     }
 
     /**
@@ -41,9 +53,7 @@ class Services
      */
     public function restart(string $service): bool
     {
-        $cmd = $this->getPrivilegedCommand('rc-service');
-        exec("{$cmd} " . escapeshellarg($service) . " restart 2>&1", $output, $returnCode);
-        return $returnCode === 0;
+        return $this->control($service, 'restart');
     }
 
     /**
@@ -54,9 +64,7 @@ class Services
      */
     public function reload(string $service): bool
     {
-        $cmd = $this->getPrivilegedCommand('rc-service');
-        exec("{$cmd} " . escapeshellarg($service) . " reload 2>&1", $output, $returnCode);
-        return $returnCode === 0;
+        return $this->control($service, 'reload');
     }
 
     /**
@@ -84,10 +92,11 @@ class Services
      */
     public function isRunning(string $service): bool
     {
-        // Core services need process-based detection since they're started
-        // by Coyote's config system, not tracked by OpenRC
-        if ($this->isCoreService($service)) {
+        if ($service === 'dhcpcd') {
             return $this->isProcessRunning($service);
+        }
+        if ($service === 'lighttpd') {
+            $service = 'coyote-webadmin';
         }
 
         exec("rc-service " . escapeshellarg($service) . " status 2>&1", $output, $returnCode);
@@ -129,52 +138,60 @@ class Services
         return in_array($service, ['lighttpd', 'dropbear']);
     }
 
-    /**
-     * Enable a service to start at boot.
-     *
-     * @param string $service Service name
-     * @param string $runlevel Runlevel (default: default)
-     * @return bool True if successful
-     */
-    public function enable(string $service, string $runlevel = 'default'): bool
+    /** These settings are saved through the same confirmed Apply as WebAdmin. */
+    public const BOOT_SETTINGS = [
+        'dnsmasq' => 'services.dhcpd.enabled',
+        'ntpd' => 'services.ntp.enabled',
+        'haproxy' => 'loadbalancer.enabled',
+        'strongswan' => 'vpn.ipsec.enabled',
+    ];
+
+    public static function configured(string $service, RunningConfig $config): bool
     {
-        $cmd = $this->getPrivilegedCommand('rc-update');
-        exec("{$cmd} add " . escapeshellarg($service) . " " . escapeshellarg($runlevel) . " 2>&1", $output, $returnCode);
-        return $returnCode === 0;
+        if ($service === 'dhcpcd') {
+            foreach ($config->get('network.interfaces', []) as $interface) {
+                if (($interface['type'] ?? '') === 'dhcp' && ($interface['enabled'] ?? true)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if ($service === 'dnsmasq' && $config->get('services.dns.enabled', false)) {
+            return true;
+        }
+        if ($service === 'strongswan') {
+            $active = array_filter($config->get('vpn.ipsec.tunnels', []), static fn($t) => $t['enabled'] ?? true);
+            return $active && $config->get('vpn.ipsec.enabled', false);
+        }
+        if (isset(self::BOOT_SETTINGS[$service])) {
+            return (bool)$config->get(self::BOOT_SETTINGS[$service], $service === 'ntpd');
+        }
+        return in_array($service, ['dropbear', 'lighttpd'], true)
+            || is_link('/etc/runlevels/boot/' . $service) || is_link('/etc/runlevels/default/' . $service);
     }
 
-    /**
-     * Disable a service from starting at boot.
-     *
-     * @param string $service Service name
-     * @param string $runlevel Runlevel (default: default)
-     * @return bool True if successful
-     */
-    public function disable(string $service, string $runlevel = 'default'): bool
-    {
-        $cmd = $this->getPrivilegedCommand('rc-update');
-        exec("{$cmd} del " . escapeshellarg($service) . " " . escapeshellarg($runlevel) . " 2>&1", $output, $returnCode);
-        return $returnCode === 0;
-    }
-
-    /**
-     * Check if a service is enabled at boot.
-     *
-     * @param string $service Service name
-     * @return bool True if enabled
-     */
+    /** Show the next boot's intent, even while a candidate awaits confirmation. */
     public function isEnabled(string $service): bool
     {
-        exec("rc-update show 2>&1", $output, $returnCode);
-
-        $escaped = preg_quote($service, '/');
-        foreach ($output as $line) {
-            if (preg_match("/^\s*{$escaped}\s*\|/", $line)) {
-                return true;
-            }
+        try {
+            return self::configured($service, (new ConfigManager())->readPersistent());
+        } catch (\Throwable $error) {
+            return false;
         }
+    }
 
-        return false;
+    /** Do not start stale generated files for a service disabled in the running config. */
+    public function canStart(string $service): bool
+    {
+        if ($this->isCoreService($service) || $service === 'strongswan') {
+            return false;
+        }
+        try {
+            $running = (new ConfigManager())->loadRunning();
+            return $running && self::configured($service, $running);
+        } catch (\Throwable $error) {
+            return false;
+        }
     }
 
     /**
@@ -195,7 +212,7 @@ class Services
                 }
 
                 $path = $initDir . '/' . $file;
-                if (is_executable($path)) {
+                if (is_executable($path) && self::includedInBuild($file)) {
                     $services[$file] = [
                         'name' => $file,
                         'running' => $this->isRunning($file),
@@ -222,18 +239,16 @@ class Services
         return file_put_contents($configPath, $content) !== false;
     }
 
-    /**
-     * Get a command with privilege escalation if needed.
-     *
-     * @param string $command The command to run
-     * @return string The command, prefixed with doas if not running as root
-     */
-    private function getPrivilegedCommand(string $command): string
+    private function control(string $service, string $action): bool
     {
-        // If running as root, no need for doas
-        if (posix_getuid() === 0) {
-            return $command;
+        if (!self::includedInBuild($service)) {
+            return false;
         }
-        return "doas {$command}";
+        if (posix_geteuid() !== 0) {
+            return (new PrivilegedExecutor())->rcService($service, $action)['success'];
+        }
+        // Root console also manages services outside the WebAdmin allowlist.
+        exec('rc-service ' . escapeshellarg($service) . ' ' . escapeshellarg($action) . ' 2>&1', $output, $code);
+        return $code === 0;
     }
 }

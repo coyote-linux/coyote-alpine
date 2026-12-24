@@ -5,7 +5,9 @@ $status = $status ?? ['pending' => false, 'remaining' => 0, 'hasChanges' => fals
 $hasChanges = $hasChanges ?? false;
 ?>
 
-<?php if ($status['pending']): ?>
+<?php if (($status['recovering'] ?? false)): ?>
+<div class="alert alert-danger">Configuration recovery is in progress. The watchdog will retry automatically.</div>
+<?php elseif ($status['pending']): ?>
 <div class="apply-countdown-overlay" id="countdown-overlay">
     <div class="apply-countdown-modal">
         <h3>Configuration Applied</h3>
@@ -16,9 +18,11 @@ $hasChanges = $hasChanges ?? false;
         <p>If you don't confirm, the previous configuration will be restored automatically.</p>
         <div class="countdown-actions">
             <form method="post" action="/apply/confirm" style="display: inline;">
+                <input type="hidden" name="transaction" value="<?= htmlspecialchars($status['transaction']) ?>">
                 <button type="submit" class="btn btn-primary btn-large">Confirm &amp; Save</button>
             </form>
             <form method="post" action="/apply/cancel" style="display: inline;">
+                <input type="hidden" name="transaction" value="<?= htmlspecialchars($status['transaction']) ?>">
                 <button type="submit" class="btn btn-danger">Cancel &amp; Rollback</button>
             </form>
         </div>
@@ -57,7 +61,13 @@ $hasChanges = $hasChanges ?? false;
         <?php elseif ($hasChanges && !$status['pending']): ?>
             <div class="alert alert-warning">
                 <strong>Configuration changes pending.</strong>
-                <p>You have uncommitted changes in your working configuration. Apply them to activate the new settings.</p>
+                <p>Apply activates the entire shared draft. Rebooting discards unapplied changes.</p>
+                <?php if ($status['requiresCountdown']): ?>
+                <p>Check your connection and choose <strong>Confirm &amp; Save</strong> within 60 seconds.
+                    Otherwise the appliance restores the previous settings.</p>
+                <?php else: ?>
+                <p>A successful Apply saves these settings immediately without a countdown.</p>
+                <?php endif; ?>
             </div>
 
             <div class="form-actions">
@@ -68,10 +78,10 @@ $hasChanges = $hasChanges ?? false;
                     <button type="submit" class="btn btn-secondary">Discard Changes</button>
                 </form>
             </div>
-        <?php elseif ($status['pending']): ?>
+        <?php elseif (empty($status['recovering'])): ?>
             <div class="alert alert-success">
                 <strong>Configuration applied successfully.</strong>
-                <p>Please confirm the changes are working correctly, or cancel to rollback.</p>
+                <p>Test access before confirming. Cancel to restore the previous settings.</p>
             </div>
         <?php endif; ?>
     </div>

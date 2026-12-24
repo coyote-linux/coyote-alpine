@@ -52,7 +52,7 @@ $wireguardEnabled = (bool)($wireguardEnabled ?? false);
                 <td><?= (int)($interface['peer_count'] ?? 0) ?></td>
                 <td>
                     <span class="badge <?= $up ? 'badge-success' : '' ?>"<?= $up ? '' : ' style="background: #6c757d; color: #fff;"' ?>>
-                        <?= $up ? 'Up' : 'Down' ?>
+                        <?= $up ? 'Up' : htmlspecialchars(ucfirst($status['state'] ?? 'down')) ?>
                     </span>
                 </td>
                 <td>

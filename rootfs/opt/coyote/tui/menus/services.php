@@ -3,6 +3,7 @@
  * Services management menu.
  */
 
+use Coyote\Config\ConfigManager;
 use Coyote\System\Services;
 
 /**
@@ -22,15 +23,18 @@ function servicesMenu(): void
     $relevantServices = [
         'dropbear' => 'SSH Server',
         'lighttpd' => 'Web Server',
-        'dnsmasq' => 'DNS/DHCP',
-        'dhcpcd' => 'DHCP Client',
+        'dnsmasq' => 'DHCP Server',
+        'ntpd' => 'NTP Client',
         'haproxy' => 'Load Balancer',
-        'strongswan' => 'VPN Server',
+        'strongswan' => 'IPsec',
     ];
 
     while (true) {
         $items = [];
         foreach ($relevantServices as $name => $displayName) {
+            if (!Services::includedInBuild($name) || ($name !== 'lighttpd' && !is_file('/etc/init.d/' . $name))) {
+                continue;
+            }
             $isCore = in_array($name, CORE_SERVICES);
             $running = $services->isRunning($name);
             $status = $running ? "\033[32mrunning\033[0m" : "\033[31mstopped\033[0m";
@@ -57,7 +61,10 @@ function manageService(string $name, Services $services, string $displayName = '
 {
     $isCore = in_array($name, CORE_SERVICES);
     $running = $services->isRunning($name);
-    $enabled = $isCore ? true : $services->isEnabled($name);
+    $manager = new ConfigManager();
+    $candidate = $manager->loadRunning() ?? $manager->readPersistent();
+    $key = Services::BOOT_SETTINGS[$name] ?? null;
+    $enabled = $key && $manager->readPersistent()->get($key, $name === 'ntpd');
 
     if ($displayName === '') {
         $displayName = $name;
@@ -72,24 +79,26 @@ function manageService(string $name, Services $services, string $displayName = '
         echo "\nCore services cannot be stopped or disabled.\n";
         echo "Use Firewall > Access Controls to manage access.\n\n";
     } else {
+        if ($name === 'dnsmasq') {
+            echo "This setting controls DHCP. DNS forwarding may keep dnsmasq running.\n";
+        }
         echo "Enabled at boot: " . ($enabled ? 'Yes' : 'No') . "\n\n";
     }
 
     $items = [];
 
-    if (!$isCore) {
-        if ($running) {
-            $items['stop'] = ['label' => 'Stop Service'];
-            $items['restart'] = ['label' => 'Restart Service'];
-        } else {
-            $items['start'] = ['label' => 'Start Service'];
+    if ($key) {
+        if ($name !== 'strongswan' && ($running || $services->canStart($name))) {
+            if ($running) {
+                $items['stop'] = ['label' => 'Stop until reboot'];
+            }
+            if ($services->canStart($name)) {
+                $items[$running ? 'restart' : 'start'] = ['label' => $running ? 'Restart' : 'Start'];
+            }
         }
-
-        if ($enabled) {
-            $items['disable'] = ['label' => 'Disable at Boot'];
-        } else {
-            $items['enable'] = ['label' => 'Enable at Boot'];
-        }
+        $items[$enabled ? 'disable' : 'enable'] = [
+            'label' => ($enabled ? 'Disable' : 'Enable') . ' now and at boot',
+        ];
     }
 
     $items['logs'] = ['label' => 'View Logs'];
@@ -126,19 +135,13 @@ function manageService(string $name, Services $services, string $displayName = '
             break;
 
         case 'enable':
-            if ($services->enable($name)) {
-                showSuccess("Service {$displayName} enabled at boot");
-            } else {
-                showError("Failed to enable {$displayName}");
-            }
-            break;
-
         case 'disable':
-            if ($services->disable($name)) {
-                showSuccess("Service {$displayName} disabled at boot");
-            } else {
-                showError("Failed to disable {$displayName}");
+            $candidate->set($key, $choice === 'enable');
+            if ($choice === 'enable' && !Services::configured($name, $candidate)) {
+                showError("Configure an enabled {$displayName} instance in WebAdmin first.");
+                break;
             }
+            applyConsoleConfig($candidate);
             break;
 
         case 'logs':

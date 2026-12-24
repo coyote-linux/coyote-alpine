@@ -2,114 +2,19 @@
 
 namespace Coyote\Vpn;
 
-use Coyote\Util\Filesystem;
+use Coyote\System\PrivilegedExecutor;
 
 class WireGuardService
 {
-    public const CONFIG_DIR = '/etc/wireguard';
-    public const KEY_DIR = '/mnt/config/certificates/private';
+    public const CONFIG_DIR = '/run/coyote-vpn/wireguard';
 
     private string $wgBinary = '/usr/bin/wg';
-    private string $wgQuickBinary = '/usr/bin/wg-quick';
     private string $ipBinary = '/sbin/ip';
-
-    public function applyConfig(array $config): bool
-    {
-        $globalEnabled = (bool)($config['enabled'] ?? true);
-        $interfaces = is_array($config['interfaces'] ?? null) ? $config['interfaces'] : [];
-
-        if (!Filesystem::ensureDir(self::CONFIG_DIR, 0700)) {
-            return false;
-        }
-
-        $enabledInterfaces = [];
-
-        foreach ($interfaces as $name => $interface) {
-            $name = (string)$name;
-
-            if (!is_array($interface)) {
-                continue;
-            }
-
-            if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]{0,14}$/', $name)) {
-                continue;
-            }
-
-            $enabled = $globalEnabled && (bool)($interface['enabled'] ?? true);
-
-            if (!$enabled) {
-                if ($this->isInterfaceUp($name) && !$this->interfaceDown($name)) {
-                    return false;
-                }
-                continue;
-            }
-
-            $privateKey = trim((string)($interface['private_key'] ?? ''));
-            if ($privateKey === '') {
-                $privateKey = (string)($this->loadPrivateKey($name) ?? '');
-            }
-
-            if ($privateKey === '') {
-                $pair = $this->generateKeyPair();
-                $privateKey = trim((string)($pair['private_key'] ?? ''));
-                if ($privateKey === '') {
-                    return false;
-                }
-            }
-
-            $interface['private_key'] = $privateKey;
-
-            $publicKey = trim((string)($interface['public_key'] ?? ''));
-            if ($publicKey === '') {
-                $publicKey = $this->getPublicKey($privateKey);
-                $interface['public_key'] = $publicKey;
-            }
-
-            if (!$this->savePrivateKey($name, $privateKey)) {
-                return false;
-            }
-
-            $content = $this->generateConfig($name, $interface);
-            if (!$this->writeConfigFile($name, $content)) {
-                return false;
-            }
-
-            if ($this->isInterfaceUp($name) && !$this->interfaceDown($name)) {
-                return false;
-            }
-
-            if (!$this->interfaceUp($name)) {
-                return false;
-            }
-
-            $enabledInterfaces[$name] = true;
-        }
-
-        $existingConfigs = glob(self::CONFIG_DIR . '/*.conf');
-        if (is_array($existingConfigs)) {
-            foreach ($existingConfigs as $configFile) {
-                $name = basename($configFile, '.conf');
-
-                if (isset($enabledInterfaces[$name])) {
-                    continue;
-                }
-
-                if ($this->isInterfaceUp($name) && !$this->interfaceDown($name)) {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
 
     public function generateConfig(string $name, array $interface): string
     {
-        $privateKey = trim((string)($interface['private_key'] ?? ''));
-
-        if ($privateKey === '') {
-            $privateKey = (string)($this->loadPrivateKey($name) ?? '');
-        }
+        VpnValidator::validate(['wireguard' => ['interfaces' => [$name => $interface]]]);
+        $privateKey = $interface['private_key'] ?? '';
 
         $lines = [
             '[Interface]',
@@ -117,16 +22,12 @@ class WireGuardService
             'Address = ' . trim((string)($interface['address'] ?? '')),
         ];
 
-        $listenPort = (int)($interface['listen_port'] ?? 0);
+        $listenPort = (int)($interface['listen_port'] ?? 51820);
         if ($listenPort > 0) {
             $lines[] = 'ListenPort = ' . $listenPort;
         }
 
-        $dns = trim((string)($interface['dns'] ?? ''));
-        if ($dns !== '') {
-            $lines[] = 'DNS = ' . $dns;
-        }
-
+        // DNS is for exported clients. The router owns its resolver configuration.
         $mtu = (int)($interface['mtu'] ?? 0);
         if ($mtu > 0) {
             $lines[] = 'MTU = ' . $mtu;
@@ -213,72 +114,59 @@ class WireGuardService
             return '';
         }
 
-        $command = 'printf %s ' . escapeshellarg($privateKey) . ' | ' . $this->wgBinary . ' pubkey 2>&1';
-        exec($command, $output, $returnCode);
-
-        if ($returnCode !== 0 || empty($output)) {
+        // Do not expose private keys through a shell's process arguments.
+        $process = proc_open([$this->wgBinary, 'pubkey'], [
+            0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w'],
+        ], $pipes);
+        if (!is_resource($process)) {
             return '';
         }
-
-        return trim((string)$output[0]);
-    }
-
-    public function interfaceUp(string $name): bool
-    {
-        $command = $this->wgQuickBinary . ' up ' . escapeshellarg($name) . ' 2>&1';
-        exec($command, $output, $returnCode);
-        return $returnCode === 0;
-    }
-
-    public function interfaceDown(string $name): bool
-    {
-        $command = $this->wgQuickBinary . ' down ' . escapeshellarg($name) . ' 2>&1';
-        exec($command, $output, $returnCode);
-        return $returnCode === 0;
+        $written = @fwrite($pipes[0], $privateKey);
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        return proc_close($process) === 0 && $written === strlen($privateKey) ? trim((string)$output) : '';
     }
 
     public function isInterfaceUp(string $name): bool
     {
-        $command = $this->ipBinary . ' link show ' . escapeshellarg($name) . ' 2>&1';
-        exec($command, $output, $returnCode);
-        return $returnCode === 0;
+        $process = proc_open([$this->ipBinary, 'link', 'show', 'dev', $name], [
+            0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w'],
+        ], $pipes);
+        if (!is_resource($process)) {
+            return false;
+        }
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        return proc_close($process) === 0 && preg_match('/<[^>]*\bUP\b[^>]*>/', (string)$output);
     }
 
     public function getStatus(string $name): array
     {
-        $command = $this->wgBinary . ' show ' . escapeshellarg($name) . ' 2>&1';
-        exec($command, $output, $returnCode);
-
-        if ($returnCode !== 0) {
+        $result = (new PrivilegedExecutor())->execute('wg-show', [$name]);
+        if (!$result['success']) {
             return [
                 'name' => $name,
-                'up' => $this->isInterfaceUp($name),
+                'up' => false,
                 'interface' => ['name' => $name],
                 'peers' => [],
             ];
         }
 
-        $status = $this->parseWgShowOutput($output);
+        $status = $this->parseWgShowOutput(explode("\n", $result['output']));
         $status['name'] = $name;
         $status['up'] = $this->isInterfaceUp($name);
 
         return $status;
     }
 
-    public function getInterfaceStatus(): array
+    public function getInterfaceStatus(array $configured = []): array
     {
-        $names = [];
+        $names = array_fill_keys(array_keys($configured), true);
 
-        $configFiles = glob(self::CONFIG_DIR . '/*.conf');
-        if (is_array($configFiles)) {
-            foreach ($configFiles as $configFile) {
-                $names[basename($configFile, '.conf')] = true;
-            }
-        }
-
-        exec($this->wgBinary . ' show interfaces 2>&1', $output, $returnCode);
-        if ($returnCode === 0 && !empty($output)) {
-            $joined = trim(implode(' ', $output));
+        $result = (new PrivilegedExecutor())->execute('wg-show', ['interfaces']);
+        if ($result['success'] && $result['output'] !== '') {
+            $joined = trim($result['output']);
             $runningInterfaces = preg_split('/\s+/', $joined);
 
             if (is_array($runningInterfaces)) {
@@ -318,43 +206,6 @@ class WireGuardService
             'latest_handshake' => 'never',
             'transfer' => '0 B received, 0 B sent',
         ];
-    }
-
-    private function writeConfigFile(string $name, string $content): bool
-    {
-        $path = self::CONFIG_DIR . '/' . $name . '.conf';
-        return Filesystem::writeAtomic($path, $content, 0600);
-    }
-
-    private function savePrivateKey(string $name, string $key): bool
-    {
-        if (!$this->remountConfig(true)) {
-            return false;
-        }
-
-        try {
-            if (!Filesystem::ensureDir(self::KEY_DIR, 0700)) {
-                return false;
-            }
-
-            $path = self::KEY_DIR . '/wireguard-' . $name . '.key';
-            return Filesystem::writeAtomic($path, trim($key) . "\n", 0600);
-        } finally {
-            $this->remountConfig(false);
-        }
-    }
-
-    private function loadPrivateKey(string $name): ?string
-    {
-        $path = self::KEY_DIR . '/wireguard-' . $name . '.key';
-        $content = Filesystem::read($path);
-
-        if ($content === null) {
-            return null;
-        }
-
-        $key = trim($content);
-        return $key !== '' ? $key : null;
     }
 
     private function parseWgShowOutput(array $lines): array
@@ -429,14 +280,5 @@ class WireGuardService
         }
 
         return $status;
-    }
-
-    private function remountConfig(bool $writable): bool
-    {
-        $mode = $writable ? 'rw' : 'ro';
-        $command = (posix_getuid() === 0) ? 'mount' : 'doas mount';
-        exec("{$command} -o remount,{$mode} " . escapeshellarg('/mnt/config') . ' 2>&1', $output, $returnCode);
-
-        return $returnCode === 0;
     }
 }

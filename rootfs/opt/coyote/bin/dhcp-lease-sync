@@ -1,31 +1,50 @@
 #!/bin/sh
+# Persist a stable DHCPv4 snapshot only after boot restore and service activation.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
-SRC_LEASE="/var/lib/misc/dnsmasq.leases"
-DST_DIR="/mnt/config/dhcp"
-DST_LEASE="${DST_DIR}/dnsmasq.leases"
+src=/var/lib/misc/dnsmasq.leases
+dir=/mnt/config/dhcp
+dst=$dir/dnsmasq.leases
+running=/tmp/running-config
 
-[ -f "$SRC_LEASE" ] || exit 0
-mountpoint -q /mnt/config 2>/dev/null || exit 0
-
-if [ -f "$DST_LEASE" ] && cmp -s "$SRC_LEASE" "$DST_LEASE" 2>/dev/null; then
+mountpoint -q /mnt/config || exit 0
+rc-service coyote-config status >/dev/null 2>&1 || exit 0
+[ -f "$running/config.lock" ] && [ ! -L "$running/config.lock" ] || exit 0
+exec 9< "$running/config.lock"
+flock -n 9 || exit 0
+[ ! -e "$running/apply-state.json" ] || exit 0
+grep -q '^dhcp-range=' /etc/dnsmasq.d/dhcp.conf || exit 0
+rc-service --nodeps dnsmasq status >/dev/null 2>&1 || exit 0
+[ -f "$src" ] && [ ! -L "$src" ] && [ -s "$src" ] || exit 0
+[ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$dst" ] || exit 1
+[ ! -e "$dst" ] || [ -f "$dst" ] || exit 1
+if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
     exit 0
 fi
 
-mount -o remount,rw /mnt/config 2>/dev/null || exit 0
-
-mkdir -p "$DST_DIR" || {
-    mount -o remount,ro /mnt/config 2>/dev/null || true
-    exit 0
+# Leave other writers' mounts alone. A partial or empty dnsmasq rewrite must
+# never replace the last good lease file, even if it races the first size check.
+awk '$2 == "/mnt/config" && $4 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }' /proc/mounts || exit 0
+tmp=
+cleanup() {
+    result=$?
+    trap - EXIT HUP INT TERM
+    if [ -n "$tmp" ]; then
+        rm -f "$tmp" || result=1
+    fi
+    mount -o remount,ro,nodev,nosuid,noexec none /mnt/config || result=1
+    exit "$result"
 }
-
-cp "$SRC_LEASE" "$DST_LEASE" 2>/dev/null || {
-    mount -o remount,ro /mnt/config 2>/dev/null || true
-    exit 0
-}
-
-chown dnsmasq:dnsmasq "$DST_LEASE" 2>/dev/null || true
-chmod 644 "$DST_LEASE" 2>/dev/null || true
-
-mount -o remount,ro /mnt/config 2>/dev/null || true
-
-exit 0
+mount -o remount,rw,nodev,nosuid,noexec none /mnt/config
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+tmp=$(mktemp "$dir/.leases.XXXXXX")
+cat "$src" > "$tmp"
+[ -s "$tmp" ] && cmp -s "$src" "$tmp" || exit 0
+awk 'NF != 5 || $1 !~ /^[0-9]+$/ { exit 1 }' "$tmp"
+chmod 600 "$tmp"
+fsync "$tmp"
+mv -f "$tmp" "$dst"
+tmp=

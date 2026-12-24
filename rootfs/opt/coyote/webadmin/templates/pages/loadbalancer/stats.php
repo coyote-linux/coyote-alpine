@@ -39,7 +39,7 @@ $statsUri = $stats_uri ?? '/stats';
 
         <?php if ($statsEnabled && $haproxy_running): ?>
         <p class="text-muted">
-            HAProxy native stats available at port <?= (int)$statsPort ?><?= htmlspecialchars($statsUri) ?>
+            HAProxy native stats are local to the appliance at 127.0.0.1:<?= (int)$statsPort ?><?= htmlspecialchars($statsUri) ?>
         </p>
         <?php endif; ?>
     </div>

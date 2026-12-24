@@ -70,10 +70,9 @@ $isVlanInterface = $interface['isVlan'] ?? false;
                         PPPoE Assigned Address
                         <?= ($hasDynamicInterface && $dynamicInterfaceName !== $ifaceName) ? "(used by {$dynamicInterfaceName})" : '' ?>
                     </option>
-                    <option value="bridge" <?= ($config['type'] ?? '') === 'bridge' ? 'selected' : '' ?>>Bridge Member</option>
                     <?php endif; ?>
                 </select>
-                <small class="text-muted">Only one interface can use DHCP or PPPoE addressing.</small>
+                <small class="text-muted">Only one interface can use DHCP or PPPoE addressing. Bridge membership is unavailable in this release.</small>
             </div>
 
             <div class="form-row">
@@ -104,7 +103,7 @@ $isVlanInterface = $interface['isVlan'] ?? false;
                     <input type="text" id="address" name="address"
                            value="<?= htmlspecialchars($config['addresses'][0] ?? '') ?>"
                            placeholder="192.168.1.1/24">
-                    <small class="text-muted">Primary IP address in CIDR notation (e.g., 192.168.1.1/24)</small>
+                    <small class="text-muted">IPv4 or IPv6 address with prefix length, such as 192.168.1.1/24 or 2001:db8::1/64</small>
                 </div>
 
                 <div class="form-group">
@@ -167,14 +166,6 @@ $isVlanInterface = $interface['isVlan'] ?? false;
                 </div>
             </div>
 
-            <!-- Bridge Configuration -->
-            <div id="bridge-section" class="config-section" style="display: none;">
-                <h4>Bridge Configuration</h4>
-                <div class="alert alert-warning">
-                    This interface will be added to a network bridge. No IP address will be assigned directly to this interface.
-                </div>
-            </div>
-
             <!-- Disabled Configuration -->
             <div id="disabled-section" class="config-section" style="display: none;">
                 <div class="alert alert-warning">
@@ -210,7 +201,7 @@ $isVlanInterface = $interface['isVlan'] ?? false;
             </div>
 
             <p class="text-muted" style="margin-top: 1rem;">
-                Changes are saved but not applied until you click "Apply Configuration" on the Network page.
+                Save updates the shared draft. Choose Apply Configuration to activate it before rebooting.
             </p>
         </form>
     </div>
@@ -246,6 +237,9 @@ function toggleConfigSections() {
     var vlanSection = document.getElementById('vlan-section');
     var addVlanBtn = document.getElementById('add-vlan-btn');
     if (vlanSection) {
+        vlanSection.querySelectorAll('input').forEach(function(input) {
+            input.disabled = type !== 'static';
+        });
         if (type === 'static') {
             vlanSection.style.display = 'block';
             if (addVlanBtn) addVlanBtn.disabled = false;

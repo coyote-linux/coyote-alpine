@@ -60,7 +60,7 @@ $tunnels = is_array($tunnels ?? null) ? $tunnels : [];
                     <?php if ($established): ?>
                     <span class="badge badge-success">Established</span>
                     <?php else: ?>
-                    <span class="badge" style="background: #6c757d; color: #fff;">Disconnected</span>
+                    <span class="badge" style="background: #6c757d; color: #fff;"><?= htmlspecialchars(ucfirst($status['state'] ?? 'disabled')) ?></span>
                     <?php endif; ?>
                 </td>
                 <td>
@@ -94,7 +94,8 @@ document.addEventListener('DOMContentLoaded', function () {
             fetch(url, {
                 method: 'POST',
                 headers: {
-                    'X-Requested-With': 'XMLHttpRequest'
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]').content
                 }
             })
                 .then(function (response) {

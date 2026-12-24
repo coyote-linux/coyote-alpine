@@ -47,6 +47,8 @@ class FirewallSubsystem extends AbstractSubsystem
     public function getConfigKeys(): array
     {
         return [
+            'network.interfaces',
+            'network.interface_groups',
             'firewall.enabled',
             'firewall.default_policy',
             'firewall.options',
@@ -67,6 +69,8 @@ class FirewallSubsystem extends AbstractSubsystem
             'services.dhcpd.enabled',
             'services.dhcpd.interface',
             'services.dns.enabled',
+            'services.dns.interfaces',
+            'services.dns.allow_all',
             'services.upnp',
             'services.webadmin.enabled',
             'services.webadmin.allowed_hosts',
@@ -78,6 +82,14 @@ class FirewallSubsystem extends AbstractSubsystem
     public function hasChanges(array $working, array $running): bool
     {
         return $this->valuesChanged($working, $running, $this->getConfigKeys());
+    }
+
+    public function preflight(array $config): void
+    {
+        // Use an independent builder so its accumulated rules are not reused.
+        if ($config['firewall']['enabled'] ?? true) {
+            (new FirewallManager())->validateRuleset($config);
+        }
     }
 
     public function apply(array $config): array
@@ -190,17 +202,9 @@ class FirewallSubsystem extends AbstractSubsystem
                 continue;
             }
 
-            $commands = $qosManager->generateTcCommands($iface, $bandwidth);
-
-            foreach ($commands as $cmd) {
-                $result = $this->exec($cmd, true);
-
-                if (!$result['success'] && strpos($result['output'], 'Cannot delete qdisc') === false) {
-                    // Don't report errors for "cannot delete" when qdisc doesn't exist
-                    if (strpos($cmd, 'del') === false) {
-                        $errors[] = "QoS tc command failed: {$cmd}";
-                    }
-                }
+            $result = $this->getPrivilegedExecutor()->execute('qos-apply', [$iface, (string)$bandwidth]);
+            if (!$result['success']) {
+                $errors[] = "QoS configuration failed on {$iface}: " . $result['output'];
             }
         }
     }
@@ -229,7 +233,7 @@ class FirewallSubsystem extends AbstractSubsystem
 
         // Clear qdisc from each interface
         foreach ($interfaces as $iface) {
-            $this->exec("tc qdisc del dev {$iface} root 2>/dev/null", true);
+            $this->getPrivilegedExecutor()->execute('qos-clear', [$iface]);
         }
     }
 

@@ -16,8 +16,11 @@ if (!defined('COYOTE_VERSION')) {
     define('COYOTE_VERSION', '4.0.0');
 }
 if (!defined('COYOTE_CONFIG_PATH')) {
-    define('COYOTE_CONFIG_PATH', sys_get_temp_dir() . '/coyote-test-config');
+    define('COYOTE_CONFIG_PATH', sys_get_temp_dir() . '/coyote-test-config-' . getmypid());
 }
 if (!defined('COYOTE_RUNNING_CONFIG')) {
-    define('COYOTE_RUNNING_CONFIG', sys_get_temp_dir() . '/coyote-test-running');
+    define('COYOTE_RUNNING_CONFIG', sys_get_temp_dir() . '/coyote-test-running-' . getmypid());
+}
+if (!defined('COYOTE_WORKING_CONFIG')) {
+    define('COYOTE_WORKING_CONFIG', sys_get_temp_dir() . '/coyote-test-draft-' . getmypid());
 }

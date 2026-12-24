@@ -49,7 +49,7 @@ spl_autoload_register(function (string $class): void {
 });
 
 // Define common constants
-define('COYOTE_VERSION', '4.0.0');
+define('COYOTE_VERSION', (new \Coyote\System\FirmwareManager())->getCurrentVersion());
 define('COYOTE_CONFIG_PATH', '/mnt/config');
 define('COYOTE_RUNNING_CONFIG', '/tmp/running-config');
 define('COYOTE_WEBADMIN_ROOT', dirname(__DIR__));

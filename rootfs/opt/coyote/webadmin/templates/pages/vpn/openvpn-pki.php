@@ -6,14 +6,7 @@ $initialized = (bool)($initialized ?? false);
 $caInfo = is_array($caInfo ?? null) ? $caInfo : [];
 $serverCerts = is_array($serverCerts ?? null) ? $serverCerts : [];
 $clientCerts = is_array($clientCerts ?? null) ? $clientCerts : [];
-$dhGenerated = (bool)($dhGenerated ?? false);
 $serverInstances = is_array($serverInstances ?? null) ? $serverInstances : [];
-$defaultServer = '';
-
-if (!empty($serverInstances)) {
-    $keys = array_keys($serverInstances);
-    $defaultServer = (string)($keys[0] ?? '');
-}
 ?>
 
 <div class="page-header">
@@ -107,8 +100,10 @@ if (!empty($serverInstances)) {
                 <td><strong><?= htmlspecialchars($certName) ?></strong></td>
                 <td><?= $generatedAt > 0 ? date('Y-m-d H:i:s', $generatedAt) : 'Unknown' ?></td>
                 <td>
-                    <?php if ($defaultServer !== ''): ?>
-                    <a href="/vpn/openvpn/client/<?= urlencode($defaultServer) ?>/<?= urlencode($certName) ?>/download?view=1" class="btn btn-small">Download .ovpn</a>
+                    <?php if ($serverInstances): ?>
+                    <?php foreach ($serverInstances as $serverName => $instance): ?>
+                    <a href="/vpn/openvpn/client/<?= urlencode($serverName) ?>/<?= urlencode($certName) ?>/download?view=1" class="btn btn-small">Download <?= htmlspecialchars($serverName) ?>.ovpn</a>
+                    <?php endforeach; ?>
                     <?php else: ?>
                     <span class="text-muted">No server instance</span>
                     <?php endif; ?>
@@ -129,17 +124,4 @@ if (!empty($serverInstances)) {
     </form>
 </div>
 
-<div class="card">
-    <h3>DH Parameters</h3>
-    <p>
-        Status:
-        <span class="status-badge status-<?= $dhGenerated ? 'up' : 'down' ?>">
-            <?= $dhGenerated ? 'Generated' : 'Not Generated' ?>
-        </span>
-    </p>
-    <form method="post" action="/vpn/openvpn/pki/init">
-        <input type="hidden" name="action" value="dh">
-        <button type="submit" class="btn btn-small" data-confirm="Generate DH parameters now? This can take several minutes.">Generate DH</button>
-    </form>
-</div>
 <?php endif; ?>

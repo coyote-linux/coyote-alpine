@@ -3,6 +3,11 @@
 # 05-mount-firmware.sh - Mount the squashfs firmware image
 #
 
+if [ -e /tmp/firmware-reboot-required ]; then
+    error "Recovery changed the boot files. Reboot before mounting firmware."
+    return 1
+fi
+
 log "Mounting firmware image..."
 
 # Create mount point

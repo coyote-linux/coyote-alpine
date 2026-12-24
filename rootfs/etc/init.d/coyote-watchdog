@@ -1,0 +1,12 @@
+#!/sbin/openrc-run
+description="Restore unconfirmed Coyote configurations"
+supervisor=supervise-daemon
+command=/usr/bin/php83
+command_args=/opt/coyote/bin/config-watchdog
+command_user=lighttpd:lighttpd
+respawn_delay=1
+respawn_max=0
+
+depend() {
+    need coyote-firewall
+}

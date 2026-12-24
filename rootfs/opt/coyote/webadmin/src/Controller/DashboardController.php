@@ -6,9 +6,7 @@ use Coyote\System\Hardware;
 use Coyote\System\Network;
 use Coyote\System\Services;
 use Coyote\Firewall\FirewallManager;
-use Coyote\LoadBalancer\LoadBalancerManager;
 use Coyote\WebAdmin\FeatureFlags;
-use Coyote\WebAdmin\Service\ConfigService;
 
 /**
  * Dashboard controller - system overview.
@@ -41,7 +39,6 @@ class DashboardController extends BaseController
             ],
             'services' => $this->getServiceStatus($services, $features),
             'firewall' => $this->getFirewallStatus(),
-            'loadbalancer' => $features->isLoadBalancerAvailable() ? $this->getLoadBalancerStatus() : ['running' => false],
             'features' => $features->toArray(),
         ];
 
@@ -82,7 +79,7 @@ class DashboardController extends BaseController
             'lighttpd' => 'Web Server',
             'dnsmasq' => 'DNS/DHCP',
             'haproxy' => 'Load Balancer',
-            'strongswan' => 'VPN',
+            'strongswan' => 'IPsec',
         ];
 
         if (!$features->isLoadBalancerAvailable()) {
@@ -115,38 +112,10 @@ class DashboardController extends BaseController
      */
     private function getFirewallStatus(): array
     {
-        $enabled = true;
-
         try {
-            $configService = new ConfigService();
-            $runningConfig = $configService->getRunningConfig()->toArray();
-            $enabled = (bool)($runningConfig['firewall']['enabled'] ?? true);
+            return (new FirewallManager())->getStatus();
         } catch (\Throwable $e) {
-            $enabled = true;
-        }
-
-        try {
-            $manager = new FirewallManager();
-            $status = $manager->getStatus();
-            $status['enabled'] = $enabled;
-            return $status;
-        } catch (\Exception $e) {
-            return ['enabled' => $enabled, 'error' => $e->getMessage()];
-        }
-    }
-
-    /**
-     * Get load balancer status summary.
-     *
-     * @return array Load balancer status
-     */
-    private function getLoadBalancerStatus(): array
-    {
-        try {
-            $manager = new LoadBalancerManager();
-            return $manager->getStatus();
-        } catch (\Exception $e) {
-            return ['enabled' => false, 'error' => $e->getMessage()];
+            return ['state' => 'unavailable', 'enabled' => false];
         }
     }
 }

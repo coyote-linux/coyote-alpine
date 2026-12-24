@@ -20,7 +20,12 @@ INITRAMFS_SRC="${SCRIPT_DIR}/../initramfs-installer"
 INITRAMFS_BUILD="${BUILD_DIR}/initramfs-installer-build"
 ROOTFS_BUILD="${BUILD_DIR}/rootfs"
 KERNEL_TYPE="${KERNEL_TYPE:-custom}"
-KERNEL_VERSION="${KERNEL_VERSION:-7.0.3}"
+
+# Kernel version: single source of truth, shared with the Makefile and the
+# other kernel-aware build scripts. Override with KERNEL_VERSION in the env.
+source "${SCRIPT_DIR}/kernel-version.conf"
+KERNEL_VERSION="${KERNEL_VERSION:-$DEFAULT_KERNEL_VERSION}"
+
 CUSTOM_KERNEL_ROOT="${SCRIPT_DIR}/../kernel"
 CUSTOM_MODULES_ARCHIVE="${CUSTOM_KERNEL_ROOT}/output/modules-${KERNEL_VERSION}.tar.gz"
 
@@ -77,7 +82,7 @@ build_initramfs() {
     chmod +x "${INITRAMFS_BUILD}/bin/busybox"
 
     # Create busybox symlinks
-    local applets="sh ash basename cat chmod chown cp cut dd df dirname dmesg echo env expr find grep gzip gunzip head kill ln ls mkdir mknod modprobe mount mv ping ps pwd rm rmdir sed sh sleep sort switch_root sync tail tar touch tr umount uname vi wc xargs blkid"
+    local applets="sh ash basename cat chmod chown cp cut dd df dirname dmesg echo env expr find grep gzip gunzip head kill ln ls mkdir mknod modprobe mount mv ping ps pwd rm rmdir sed sha256sum sh sleep sort switch_root sync tail tar touch tr umount uname vi wc xargs blkid"
     for applet in $applets; do
         ln -sf busybox "${INITRAMFS_BUILD}/bin/${applet}"
     done
@@ -213,30 +218,15 @@ build_initramfs() {
     echo "root:x:0:0:root:/:/bin/sh" > "${INITRAMFS_BUILD}/etc/passwd"
     echo "root:x:0:" > "${INITRAMFS_BUILD}/etc/group"
 
-    # Copy openssl for signature verification (from cache created by mkinitramfs.sh)
+    # Verification is mandatory, including on installer media.
     local openssl_cache="${CACHE_DIR}/openssl"
-    if [ -d "$openssl_cache" ] && [ -x "${openssl_cache}/usr/bin/openssl" ]; then
-        echo "Including openssl for signature verification..."
-        cp -a "${openssl_cache}/usr/bin/openssl" "${INITRAMFS_BUILD}/bin/"
-        cp -a "${openssl_cache}/lib/"* "${INITRAMFS_BUILD}/lib/" 2>/dev/null || true
-        mkdir -p "${INITRAMFS_BUILD}/usr/lib"
-        cp -a "${openssl_cache}/usr/lib/"* "${INITRAMFS_BUILD}/usr/lib/" 2>/dev/null || true
-    else
-        echo "Warning: openssl not available, signature verification disabled"
-    fi
-
-    # Copy verify-signature script from main initramfs source
     local main_initramfs="${SCRIPT_DIR}/../initramfs"
-    if [ -f "${main_initramfs}/bin/verify-signature" ]; then
-        cp "${main_initramfs}/bin/verify-signature" "${INITRAMFS_BUILD}/bin/"
-        chmod +x "${INITRAMFS_BUILD}/bin/verify-signature"
-    fi
-
-    # Copy firmware signing public key
-    if [ -d "${main_initramfs}/etc/coyote/keys" ]; then
-        mkdir -p "${INITRAMFS_BUILD}/etc/coyote/keys"
-        cp "${main_initramfs}/etc/coyote/keys/"* "${INITRAMFS_BUILD}/etc/coyote/keys/" 2>/dev/null || true
-    fi
+    mkdir -p "${INITRAMFS_BUILD}/usr/lib" "${INITRAMFS_BUILD}/etc/coyote/keys"
+    cp -a "${openssl_cache}/usr/bin/openssl" "${INITRAMFS_BUILD}/bin/"
+    cp -a "${openssl_cache}/lib/"* "${INITRAMFS_BUILD}/lib/"
+    cp -a "${openssl_cache}/usr/lib/"* "${INITRAMFS_BUILD}/usr/lib/"
+    install -m 755 "${main_initramfs}/bin/"verify-{artifact,signature} "${INITRAMFS_BUILD}/bin/"
+    install -m 644 "${main_initramfs}/etc/coyote/keys/firmware-signing.pub" "${INITRAMFS_BUILD}/etc/coyote/keys/"
 
     # Create the cpio archive
     echo "Creating installer initramfs archive..."

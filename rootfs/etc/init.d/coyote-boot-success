@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+description="Confirm the trial firmware once the management plane is operational"
+
+depend() {
+    need coyote-services coyote-firewall coyote-watchdog coyote-webadmin dropbear
+}
+
+start() {
+    local flag=/mnt/boot/firmware/.boot-pending boot_id result=0
+    [ -e "$flag" ] || return 0
+    boot_id=$(cat /proc/sys/kernel/random/boot_id) || return 1
+    [ -n "$boot_id" ] && [ "$(cat "$flag")" = "$boot_id" ] || return 1
+    pidof lighttpd >/dev/null && pidof dropbear >/dev/null || return 1
+    # The supervisor may start even when the PHP worker cannot initialize.
+    # A new boot always has an empty /tmp, so require the first heartbeat.
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        [ -f /tmp/running-config/watchdog ] && break
+        sleep 1
+    done
+    [ -f /tmp/running-config/watchdog ] || return 1
+    ebegin "Confirming trial firmware"
+    mount -o remount,rw /mnt/boot || { eend 1; return 1; }
+    rm "$flag" && sync || result=1
+    mount -o remount,ro /mnt/boot || result=1
+    eend "$result"
+}

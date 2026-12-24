@@ -1,17 +1,17 @@
 <?php
 $pageTitle = 'VPN';
 $page = 'vpn';
-$ipsecAvailable = (bool)($ipsecAvailable ?? true);
+$ipsecAvailable = (bool)($ipsecAvailable ?? false);
 $ipsecEnabled = (bool)($ipsecEnabled ?? false);
 $ipsecRunning = (bool)($ipsecRunning ?? false);
 $tunnelCount = (int)($tunnelCount ?? 0);
 $activeCount = (int)($activeCount ?? 0);
-$openvpnAvailable = (bool)($openvpnAvailable ?? true);
+$openvpnAvailable = (bool)($openvpnAvailable ?? false);
 $openvpnEnabled = (bool)($openvpnEnabled ?? false);
 $openvpnCount = (int)($openvpnCount ?? 0);
 $openvpnRunningCount = (int)($openvpnRunningCount ?? 0);
 $openvpnClientCount = (int)($openvpnClientCount ?? 0);
-$wireguardAvailable = (bool)($wireguardAvailable ?? true);
+$wireguardAvailable = (bool)($wireguardAvailable ?? false);
 $wireguardEnabled = (bool)($wireguardEnabled ?? false);
 $wireguardInterfaceCount = (int)($wireguardInterfaceCount ?? 0);
 $wireguardRunningCount = (int)($wireguardRunningCount ?? 0);

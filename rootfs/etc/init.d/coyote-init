@@ -5,7 +5,7 @@
 # This service runs early in boot to:
 # - Load network interface kernel modules
 # - Create runtime directories
-# - Load the Coyote configuration
+# - Prepare hardware for the configuration service
 #
 
 description="Coyote Linux system initialization"
@@ -40,6 +40,7 @@ start() {
     modprobe -q ice 2>/dev/null || true           # Intel E800 series
 
     # Realtek NIC drivers
+    modprobe -q r8152 2>/dev/null || true         # Realtek USB Ethernet
     modprobe -q r8169 2>/dev/null || true         # Realtek 8169/8168/8101/8125
 
     # Broadcom NIC drivers
@@ -47,6 +48,7 @@ start() {
     modprobe -q bnx2 2>/dev/null || true          # Broadcom NetXtreme II
 
     # Other common NIC drivers
+    modprobe -q be2net 2>/dev/null || true        # Emulex OneConnect
     modprobe -q atlantic 2>/dev/null || true      # Aquantia/Marvell
     modprobe -q mlx4_en 2>/dev/null || true       # Mellanox ConnectX-3
     modprobe -q mlx5_core 2>/dev/null || true     # Mellanox ConnectX-4+
@@ -55,11 +57,7 @@ start() {
     # Wait briefly for interfaces to appear
     sleep 1
 
-    # Load Coyote configuration into running config
-    einfo "Loading configuration..."
-    /opt/coyote/bin/coyote-cli config load
-
-    eend $?
+    eend 0
 }
 
 stop() {

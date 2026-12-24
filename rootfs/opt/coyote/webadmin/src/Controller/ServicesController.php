@@ -16,7 +16,7 @@ class ServicesController extends BaseController
         'dropbear' => 'SSH Server',
         'dnsmasq' => 'DNS/DHCP Server',
         'haproxy' => 'Load Balancer',
-        'strongswan' => 'VPN Server',
+        'strongswan' => 'IPsec',
         'crond' => 'Cron Daemon',
         'ntpd' => 'NTP Client',
         'syslog' => 'System Logger',
@@ -58,6 +58,7 @@ class ServicesController extends BaseController
                 'running' => $svc->isRunning($name),
                 'enabled' => $isCoreService ? true : $svc->isEnabled($name),
                 'core' => $isCoreService,
+                'canStart' => $svc->canStart($name),
             ];
         }
 
@@ -75,9 +76,8 @@ class ServicesController extends BaseController
     {
         $service = $params['service'] ?? '';
 
-        if (!$this->isAllowedService($service)) {
-            $this->flash('error', "Service '{$service}' is not allowed to be managed");
-            $this->redirect('/services');
+        if (!$this->isAllowedService($service) || $service === 'strongswan') {
+            $this->renderError('Service not available', 404);
             return;
         }
 
@@ -90,7 +90,9 @@ class ServicesController extends BaseController
 
         $svc = new Services();
 
-        if ($svc->isRunning($service)) {
+        if (!$svc->canStart($service)) {
+            $this->flash('error', 'Enable and apply this service in its settings first.');
+        } elseif ($svc->isRunning($service)) {
             $this->flash('warning', "Service '{$service}' is already running");
         } elseif ($svc->start($service)) {
             $this->flash('success', "Service '{$service}' started successfully");
@@ -108,9 +110,8 @@ class ServicesController extends BaseController
     {
         $service = $params['service'] ?? '';
 
-        if (!$this->isAllowedService($service)) {
-            $this->flash('error', "Service '{$service}' is not allowed to be managed");
-            $this->redirect('/services');
+        if (!$this->isAllowedService($service) || $service === 'strongswan') {
+            $this->renderError('Service not available', 404);
             return;
         }
 
@@ -141,15 +142,16 @@ class ServicesController extends BaseController
     {
         $service = $params['service'] ?? '';
 
-        if (!$this->isAllowedService($service)) {
-            $this->flash('error', "Service '{$service}' is not allowed to be managed");
-            $this->redirect('/services');
+        if (!$this->isAllowedService($service) || $service === 'strongswan') {
+            $this->renderError('Service not available', 404);
             return;
         }
 
         $svc = new Services();
 
-        if ($svc->restart($service)) {
+        if (!$svc->canStart($service)) {
+            $this->flash('error', 'Restart requires a configured, manageable service.');
+        } elseif ($svc->restart($service)) {
             $this->flash('success', "Service '{$service}' restarted successfully");
         } else {
             $this->flash('error', "Failed to restart service '{$service}'");

@@ -2,186 +2,95 @@
 
 namespace Coyote\Config;
 
+use Coyote\System\ApplyPolicy;
+use Coyote\System\PrivilegedExecutor;
+
 /**
- * Central configuration management for Coyote Linux.
- *
- * Handles loading, saving, and applying system configuration.
- * Configuration is stored as JSON on persistent storage and
- * loaded into RAM as the "running configuration".
+ * Only load() explicitly replaces running state from disk. Inspection, backup
+ * and restore preparation must leave all three configuration files untouched.
  */
 class ConfigManager
 {
-    /** @var string Path to persistent configuration storage */
+    private ConfigLoader $loader;
+    private ConfigWriter $writer;
+    private ConfigValidator $validator;
+    private ?RunningConfig $runningConfig = null;
     private string $persistentPath;
-
-    /** @var string Path to running configuration in RAM */
     private string $runningPath;
 
-    /** @var ConfigLoader */
-    private ConfigLoader $loader;
-
-    /** @var ConfigWriter */
-    private ConfigWriter $writer;
-
-    /** @var ConfigValidator */
-    private ConfigValidator $validator;
-
-    /** @var RunningConfig|null Currently loaded configuration */
-    private ?RunningConfig $runningConfig = null;
-
-    /**
-     * Create a new ConfigManager instance.
-     *
-     * @param string $persistentPath Path to persistent config (default: /mnt/config)
-     * @param string $runningPath Path to running config in RAM (default: /tmp/running-config)
-     */
     public function __construct(
-        string $persistentPath = '/mnt/config',
-        string $runningPath = '/tmp/running-config'
+        ?string $persistentPath = null,
+        ?string $runningPath = null,
+        private ?PrivilegedExecutor $mounts = null
     ) {
-        $this->persistentPath = $persistentPath;
-        $this->runningPath = $runningPath;
+        $this->persistentPath = $persistentPath ?? (defined('COYOTE_CONFIG_PATH') ? COYOTE_CONFIG_PATH : '/mnt/config');
+        $this->runningPath = $runningPath ?? (defined('COYOTE_RUNNING_CONFIG') ? COYOTE_RUNNING_CONFIG : '/tmp/running-config');
         $this->loader = new ConfigLoader();
         $this->writer = new ConfigWriter();
         $this->validator = new ConfigValidator();
+        // Alternate paths (e.g. an offline configuration directory) are not mount points.
+        if ($this->persistentPath === '/mnt/config') {
+            $this->mounts ??= new PrivilegedExecutor();
+        }
     }
 
-    /**
-     * Load configuration from persistent storage into running config.
-     *
-     * @return RunningConfig The loaded configuration
-     * @throws \RuntimeException If configuration cannot be loaded
-     */
     public function load(): RunningConfig
     {
-        $configFile = $this->persistentPath . '/system.json';
+        $data = $this->hasPersistentConfig()
+            ? $this->readPersistent()->toArray()
+            : $this->getDefaults();
 
-        if (!file_exists($configFile)) {
-            // Load defaults if no config exists
-            $this->runningConfig = new RunningConfig($this->getDefaults());
-        } else {
-            $data = $this->loader->load($configFile);
-            $this->runningConfig = new RunningConfig($data);
-        }
-
-        // Write to running config location
-        $this->writer->write($this->runningPath . '/system.json', $this->runningConfig->toArray());
-
-        return $this->runningConfig;
+        $this->assertValid($data);
+        $this->writer->write($this->runningPath . '/system.json', $data);
+        return $this->runningConfig = new RunningConfig($data);
     }
 
-    /**
-     * Get the currently loaded running configuration.
-     *
-     * @return RunningConfig|null
-     */
+    public function hasPersistentConfig(): bool
+    {
+        $file = $this->persistentPath . '/system.json';
+        return file_exists($file) || is_link($file);
+    }
+
+    public function readPersistent(): RunningConfig
+    {
+        return new RunningConfig($this->loader->load($this->persistentPath . '/system.json'));
+    }
+
     public function getRunningConfig(): ?RunningConfig
     {
         return $this->runningConfig;
     }
 
-    /**
-     * Save running configuration to persistent storage.
-     *
-     * @return bool True if saved successfully
-     */
-    public function save(): bool
+    public function loadRunning(): ?RunningConfig
     {
-        if (!$this->runningConfig) {
-            return false;
+        $file = $this->runningPath . '/system.json';
+        $this->runningConfig = null;
+        if (file_exists($file)) {
+            $this->runningConfig = new RunningConfig($this->loader->load($file));
         }
-
-        // Validate before saving
-        $errors = $this->validator->validate($this->runningConfig->toArray());
-        if (!empty($errors)) {
-            return false;
-        }
-
-        // Remount config partition read-write for saving
-        $this->remountConfig(true);
-
-        try {
-            $result = $this->writer->write(
-                $this->persistentPath . '/system.json',
-                $this->runningConfig->toArray()
-            );
-        } finally {
-            // Always remount read-only after save attempt
-            $this->remountConfig(false);
-        }
-
-        return $result;
+        return $this->runningConfig;
     }
 
-    /**
-     * Save running configuration to RAM only (not persistent storage).
-     *
-     * This is used for applying changes without persisting them to disk.
-     * Changes will be lost on reboot unless save() is called.
-     *
-     * @return bool True if saved successfully
-     */
-    public function saveRunning(): bool
+    public function save(): bool
     {
-        if (!$this->runningConfig) {
+        if ($this->validate()) {
             return false;
         }
 
-        // Ensure running config directory exists
-        $runningDir = dirname($this->runningPath . '/system.json');
-        if (!is_dir($runningDir)) {
-            mkdir($runningDir, 0755, true);
-        }
+        return $this->withWritableConfig(fn() => $this->writer->write(
+            $this->persistentPath . '/system.json',
+            $this->runningConfig->toArray()
+        ));
+    }
 
-        return $this->writer->write(
+    public function saveRunning(): bool
+    {
+        return !$this->validate() && $this->writer->write(
             $this->runningPath . '/system.json',
             $this->runningConfig->toArray()
         );
     }
 
-    /**
-     * Load configuration from running config in RAM (not persistent storage).
-     *
-     * Use this when you need to persist changes that were already saved
-     * to running config via saveRunning(). This loads from /tmp/running-config
-     * instead of /mnt/config.
-     *
-     * @return RunningConfig|null The loaded configuration, or null if not found
-     */
-    public function loadRunning(): ?RunningConfig
-    {
-        $configFile = $this->runningPath . '/system.json';
-
-        if (!file_exists($configFile)) {
-            return null;
-        }
-
-        $data = $this->loader->load($configFile);
-        $this->runningConfig = new RunningConfig($data);
-
-        return $this->runningConfig;
-    }
-
-    /**
-     * Remount the config partition.
-     *
-     * @param bool $writable True for read-write, false for read-only
-     * @return bool True if successful
-     */
-    private function remountConfig(bool $writable): bool
-    {
-        $mode = $writable ? 'rw' : 'ro';
-        // Use doas for privilege escalation when running as non-root (e.g., web server)
-        $cmd = (posix_getuid() === 0) ? 'mount' : 'doas mount';
-        exec("{$cmd} -o remount,{$mode} " . escapeshellarg($this->persistentPath) . " 2>&1", $output, $returnCode);
-        return $returnCode === 0;
-    }
-
-    /**
-     * Validate the current running configuration.
-     *
-     * @return array Array of validation errors, empty if valid
-     */
     public function validate(): array
     {
         if (!$this->runningConfig) {
@@ -191,100 +100,168 @@ class ConfigManager
         return $this->validator->validate($this->runningConfig->toArray());
     }
 
-    /**
-     * Get default configuration values.
-     *
-     * @return array Default configuration
-     */
+    private function assertValid(array $data): void
+    {
+        $errors = $this->validator->validate($data);
+        if ($errors) {
+            throw new \RuntimeException('Invalid configuration: ' . implode('; ', $errors));
+        }
+    }
+
     public function getDefaults(): array
     {
-        $defaultsFile = '/opt/coyote/defaults/system.json';
-
-        if (file_exists($defaultsFile)) {
-            return $this->loader->load($defaultsFile);
-        }
-
-        return [
-            'system' => [
-                'hostname' => 'coyote',
-                'nameservers' => ['1.1.1.1'],
-                'timezone' => 'UTC',
-            ],
-            'network' => [
-                'interfaces' => [],
-                'routes' => [],
-            ],
-            'services' => [],
-            'addons' => [],
-        ];
+        return $this->loader->load(dirname(__DIR__, 3) . '/defaults/system.json');
     }
 
-    /**
-     * Create a backup of the current configuration.
-     *
-     * @param string $backupName Name for the backup
-     * @return bool True if backup created successfully
-     */
+    private function withWritableConfig(callable $operation): mixed
+    {
+        if ($this->mounts && !$this->mounts->mountConfigRw()['success']) {
+            throw new \RuntimeException('Cannot remount the configuration partition read-write');
+        }
+        try {
+            return $operation();
+        } finally {
+            if ($this->mounts && !$this->mounts->mountConfigRo()['success']) {
+                throw new \RuntimeException('Cannot restore read-only configuration mount. Check the partition immediately.');
+            }
+        }
+    }
+
+    private function backupPath(string $name): string
+    {
+        if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/D', $name) || str_contains($name, '..')) {
+            throw new \InvalidArgumentException('Invalid backup name');
+        }
+
+        $dir = $this->persistentPath . '/backups';
+        $file = $dir . '/' . $name . '.json';
+        if (is_link($dir) || is_link($file)) {
+            throw new \RuntimeException('Invalid backup path');
+        }
+        return $file;
+    }
+
+    public function listBackups(): array
+    {
+        $backups = [];
+        $dir = $this->persistentPath . '/backups';
+        if (is_link($dir) || !is_dir($dir)) {
+            return [];
+        }
+        foreach (glob($dir . '/*.json') ?: [] as $file) {
+            $name = basename($file, '.json');
+            if (is_link($file) || !is_file($file)) {
+                continue;
+            }
+            try {
+                $this->backupPath($name);
+            } catch (\InvalidArgumentException $e) {
+                continue;
+            }
+            $backups[] = [
+                'name' => $name,
+                'date' => date('Y-m-d H:i:s', filemtime($file)),
+                'size' => filesize($file),
+            ];
+        }
+        usort($backups, static fn($a, $b) => strcmp($b['date'], $a['date']));
+        return $backups;
+    }
+
     public function backup(string $backupName): bool
     {
-        $backupDir = $this->persistentPath . '/backups';
-        $backupFile = $backupDir . '/' . $backupName . '.json';
-        $sourceFile = $this->persistentPath . '/system.json';
-
-        if (!file_exists($sourceFile)) {
+        $path = $this->backupPath($backupName);
+        if (file_exists($path) || !is_file($this->persistentPath . '/system.json')) {
             return false;
         }
-
-        // Remount config partition read-write
-        $this->remountConfig(true);
-
-        try {
-            if (!is_dir($backupDir)) {
-                mkdir($backupDir, 0755, true);
-                // Set ownership for web admin access
-                @chown($backupDir, 'lighttpd');
-                @chgrp($backupDir, 'lighttpd');
-            }
-
-            $result = copy($sourceFile, $backupFile);
-
-            if ($result) {
-                // Set ownership for web admin access
-                @chown($backupFile, 'lighttpd');
-                @chgrp($backupFile, 'lighttpd');
-            }
-        } finally {
-            $this->remountConfig(false);
-        }
-
-        return $result;
+        $data = $this->readPersistent()->toArray();
+        return $this->withWritableConfig(fn() => $this->writer->write($path, $data));
     }
 
-    /**
-     * Restore configuration from a backup.
-     *
-     * @param string $backupName Name of the backup to restore
-     * @return bool True if restored successfully
-     */
-    public function restore(string $backupName): bool
+    public function deleteBackup(string $backupName): bool
     {
-        $backupFile = $this->persistentPath . '/backups/' . $backupName . '.json';
+        $path = $this->backupPath($backupName);
+        return is_file($path) && $this->withWritableConfig(fn() => unlink($path));
+    }
 
-        if (!file_exists($backupFile)) {
+    /** Prepare a candidate only. WebAdmin and the console own Apply/Confirm. */
+    public function loadBackup(string $backupName): RunningConfig
+    {
+        return $this->loadRestoreFile($this->backupPath($backupName));
+    }
+
+    public function loadRestoreFile(string $path): RunningConfig
+    {
+        $current = $this->loadRunning();
+        if (!$current) {
+            throw new \RuntimeException('Running configuration unavailable');
+        }
+        return $this->restoreCandidate($path, $current);
+    }
+
+    private function restoreCandidate(string $path, RunningConfig $current): RunningConfig
+    {
+        if (is_file($path) && filesize($path) > ApplyPolicy::MAX_REQUEST) {
+            throw new \RuntimeException('Backup exceeds the configuration helper size limit');
+        }
+        $data = $this->loader->load($path);
+        $this->assertValid($data);
+        if (!isset($data['network']['interfaces'])) {
+            throw new \RuntimeException('Backup is missing network interfaces');
+        }
+
+        // Restores cannot roll back a password rotation or import another
+        // device's accounts. Credentials change only through enrollment/rotation.
+        $candidate = new RunningConfig($data);
+        foreach (['users', 'system.root_password_hash'] as $key) {
+            if ($current->has($key)) {
+                $candidate->set($key, $current->get($key));
+            } else {
+                $candidate->remove($key);
+            }
+        }
+        ApplyPolicy::validateConfig($current->toArray(), $candidate->toArray(), false);
+        return $candidate;
+    }
+
+    /** Consume an offline edit once, before enrollment or any network services. */
+    public function recover(): bool
+    {
+        $pending = $this->persistentPath . '/.recovery-candidate.json';
+        if (!file_exists($pending) && !is_link($pending)) {
             return false;
         }
 
-        $destFile = $this->persistentPath . '/system.json';
+        return $this->withWritableConfig(function () use ($pending) {
+            // A failed validation, write or interrupted boot must never retry this edit.
+            $rejected = $this->persistentPath . '/.recovery-rejected.json';
+            if (!rename($pending, $rejected)) {
+                throw new \RuntimeException('Cannot quarantine recovery configuration');
+            }
+            $current = $this->readPersistent();
+            $candidate = $this->restoreCandidate($rejected, $current);
+            $backup = $this->backupPath('pre-recovery-' . date('Y-m-d-His') . '-' . bin2hex(random_bytes(3)));
+            $this->writer->write($backup, $current->toArray());
+            $this->writer->write($this->persistentPath . '/system.json', $candidate->toArray());
+            if (!unlink($rejected)) {
+                throw new \RuntimeException('Recovery installed, but cleanup failed');
+            }
+            return true;
+        });
+    }
 
-        // Remount config partition read-write
-        $this->remountConfig(true);
-
-        try {
-            $result = copy($backupFile, $destFile);
-        } finally {
-            $this->remountConfig(false);
-        }
-
-        return $result;
+    /** Keep system.json present so the configuration partition remains discoverable. */
+    public function factoryReset(): bool
+    {
+        $defaults = $this->getDefaults();
+        $this->assertValid($defaults);
+        return $this->withWritableConfig(function () use ($defaults) {
+            $pending = $this->persistentPath . '/.recovery-candidate.json';
+            if ((file_exists($pending) || is_link($pending)) && !unlink($pending)) {
+                throw new \RuntimeException('Cannot cancel pending recovery edit');
+            }
+            $this->writer->write($this->persistentPath . '/system.json', $defaults);
+            return $this->readPersistent()->toArray() === $defaults;
+        });
     }
 }

@@ -79,7 +79,7 @@ class FrontendConfig
     /**
      * Add an SSL certificate.
      *
-     * @param string $certPath Path to certificate file
+     * @param string $certPath Server certificate ID from CertificateStore
      * @return static
      */
     public function sslCert(string $certPath): static

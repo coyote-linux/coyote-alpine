@@ -4,7 +4,7 @@ namespace Coyote\Certificate;
 
 class CertificateValidator
 {
-    private const MAX_UPLOAD_SIZE = 1048576;
+    public const MAX_UPLOAD_SIZE = 1048576;
 
     public static function validate(string $content, string $expectedType): array
     {
@@ -15,14 +15,17 @@ class CertificateValidator
             return $errors;
         }
 
-        if (!CertificateInfo::isValidPem($content)) {
+        if (strlen($content) > self::MAX_UPLOAD_SIZE) {
+            return ['PEM content exceeds maximum size of 1MB'];
+        }
+        if (!str_starts_with(ltrim($content), '-----BEGIN ') || str_contains($content, "\0")) {
             $errors[] = 'Content is not valid PEM data';
             return $errors;
         }
 
         if ($expectedType === CertificateStore::DIR_PRIVATE) {
-            if (!CertificateInfo::isPemPrivateKey($content)) {
-                $errors[] = 'Expected a PEM private key';
+            if (!CertificateInfo::isPemPrivateKey($content) || !@openssl_pkey_get_private($content)) {
+                $errors[] = 'Expected an unencrypted PEM private key';
             }
 
             return $errors;
@@ -40,6 +43,11 @@ class CertificateValidator
         if (!CertificateInfo::isPemCertificate($content)) {
             $errors[] = 'Expected a PEM certificate';
             return $errors;
+        }
+
+        if ($expectedType === CertificateStore::DIR_SERVER && CertificateInfo::isPemPrivateKey($content)
+            && !CertificateInfo::certMatchesKey($content, $content)) {
+            return ['The server certificate does not match the included private key'];
         }
 
         $certificateInfo = CertificateInfo::parse($content);
