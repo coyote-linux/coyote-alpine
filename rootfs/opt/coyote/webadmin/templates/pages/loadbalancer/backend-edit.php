@@ -35,7 +35,7 @@ $balanceAlgorithms = [
             <div class="form-group">
                 <label for="name">Backend Name</label>
                 <input type="text" id="name" name="name" required
-                       pattern="[a-zA-Z][a-zA-Z0-9_-]*" maxlength="32"
+                       pattern="[a-zA-Z][a-zA-Z0-9_\-]*" maxlength="32"
                        placeholder="web-servers" value="<?= htmlspecialchars($name) ?>">
                 <small class="text-muted">Letters, numbers, underscores, hyphens. Must start with a letter.</small>
             </div>

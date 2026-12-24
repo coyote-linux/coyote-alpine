@@ -8,12 +8,14 @@ import logging
 import os
 import re
 import secrets
+import ssl
 import subprocess
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 import urllib3
@@ -156,6 +158,13 @@ class Web:
         balancer = features['load_balancer']
         dashboard = self.request('/dashboard').text
         services = self.request('/services').text
+        network = self.request('/network').text
+        check('<td>10.0.2.0/24</td>' in network, 'Missing connected slirp route in WebAdmin')
+        for path, title, page in [('dashboard', 'Dashboard', dashboard), ('services', 'Services', services),
+                                  ('network', 'Network', network)]:
+            check(f'<title>{title}</title>' in page and f'<h1>{title}</h1>' in page,
+                  f'Incorrect title or heading on {path}')
+            check(f'href="/{path}" class="active"' in page, f'Incorrect active menu on {path}')
         for page in (dashboard, services):
             check(('href="/vpn"' in page) == any(vpn.values()), 'Wrong VPN navigation')
             check(('href="/loadbalancer"' in page) == balancer, 'Wrong load balancer navigation')
@@ -309,6 +318,12 @@ def fresh_install(work, media, version, candidate):
         enroll(vm, admin, version)
         web = Web(vm, admin, version)
         web.check_features()
+        if media.suffix == '.iso' and os.environ.get('COYOTE_TEST_BROWSER'):
+            # Only the disposable VM's loopback forward. Keep credentials out of argv.
+            address = urlsplit(web.base)
+            certificate = ssl.get_server_certificate((address.hostname, address.port), timeout=10)
+            subprocess.run(['node', Path(__file__).with_name('browser-regression.cjs')], check=True,
+                           input=json.dumps([web.base, admin, certificate]), text=True, timeout=120)
         check(web.change(hostname='gate-test')['success'], 'Could not persist hostname')
         if media.suffix == '.iso':
             # DHCP -> static DNS changes the DHCP client flags and starts the
@@ -316,8 +331,13 @@ def fresh_install(work, media, version, candidate):
             trial = web.change(hostname='unconfirmed', nameservers=['192.0.2.53'])
             check(trial['requiresCountdown'] and trial['transaction'], 'Expected a guarded Apply')
             check(web.request('/api/status/system').json()['hostname'] == 'unconfirmed', 'Trial did not go live')
+            check('Confirm &amp; Save' in web.request('/apply').text, 'Missing countdown for trial')
             report('Leaving a live trial unconfirmed, with no management requests for 65 seconds')
             time.sleep(65)
+            result = web.request('/apply').text
+            check('Confirmation timed out' in result and 'applied and saved' not in result,
+                  'WebAdmin failed to distinguish a timeout from a save')
+            check('Confirmation timed out' not in web.request('/apply').text, 'Stale rollback message')
             web = Web(vm, admin, version, 'gate-test')
             config = web.request('/api/config').json()
             check(not config['status']['hasChanges'] and not config['config']['system']['nameservers'],

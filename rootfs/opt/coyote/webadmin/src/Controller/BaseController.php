@@ -5,7 +5,6 @@ namespace Coyote\WebAdmin\Controller;
 use Coyote\WebAdmin\Csrf;
 use Coyote\WebAdmin\FeatureFlags;
 use Coyote\WebAdmin\Service\ApplyService;
-use Coyote\WebAdmin\Service\ConfigService;
 
 /**
  * Base controller with common functionality.
@@ -52,12 +51,24 @@ abstract class BaseController
             $data['applyStatus'] = $applyService->getStatus();
         }
 
-        if (!isset($data['hasUncommittedChanges'])) {
-            $configService = new ConfigService();
-            $data['hasUncommittedChanges'] = $configService->hasUncommittedChanges();
+        $data['hasUncommittedChanges'] ??= $data['applyStatus']['hasChanges'];
+
+        // Other administrators can confirm or cancel the same trial. Only
+        // report an automatic rollback for a trial this session observed.
+        $timedOut = false;
+        if ($data['applyStatus']['pending']) {
+            $_SESSION['apply_transaction'] = $data['applyStatus']['transaction'];
+        } elseif (isset($_SESSION['apply_transaction'])) {
+            $timedOut = ApplyService::rolledBackOnTimeout($_SESSION['apply_transaction']);
+            unset($_SESSION['apply_transaction']);
         }
 
-        extract($data);
+        extract($data, EXTR_SKIP);
+
+        // Page templates set the title and active section used by the layout.
+        ob_start();
+        include $templateFile;
+        $pageContent = ob_get_clean();
 
         ob_start();
         include $this->templatesPath . '/layout/main.php';

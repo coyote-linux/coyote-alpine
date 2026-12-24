@@ -103,6 +103,7 @@ class ApplyTransactionTest extends TestCase
         self::assertFalse($this->service->confirm('stale')['success']);
         self::assertFalse($this->service->cancel('stale')['success']);
         self::assertTrue($this->service->confirm($id)['success']);
+        self::assertFalse(ApplyService::rolledBackOnTimeout($id));
         self::assertSame('candidate', $this->live['system']['hostname']);
         self::assertSame($this->live, $this->config->savedConfig());
         self::assertSame($this->live, $this->config->getRunningConfig()->toArray());
@@ -120,14 +121,35 @@ class ApplyTransactionTest extends TestCase
 
     public function testExpiryAndInterruptedConsoleApply(): void
     {
-        $this->service->apply();
+        $id = $this->service->apply()['transaction'];
         $this->interrupt(['deadline' => 0]);
         $this->assertRestored();
+        self::assertTrue(ApplyService::rolledBackOnTimeout($id));
+        self::assertFalse(ApplyService::rolledBackOnTimeout('different'));
         self::assertFalse($this->config->hasUncommittedChanges());
         $console = $this->config->getRunningConfig()->set('system.hostname', 'console');
         self::assertTrue($this->service->apply($console)['success']);
         $this->interrupt(['phase' => 'applying']);
         $this->assertRestored();
+    }
+
+    public function testTimeoutNoticeRequiresSuccessfulRecoveryAndMatchesOnlyThatTrial(): void
+    {
+        $id = $this->service->apply()['transaction'];
+        $this->failRecovery = true;
+        $this->interrupt(['deadline' => 0]);
+        self::assertTrue($this->service->getStatus()['recovering']);
+        self::assertFalse(ApplyService::rolledBackOnTimeout($id));
+
+        $this->failRecovery = false;
+        $this->interrupt(['retry_at' => 0]);
+        $this->assertRestored();
+        self::assertTrue(ApplyService::rolledBackOnTimeout($id));
+
+        $this->config->saveWorkingConfig($this->config->getRunningConfig()->set('system.hostname', 'next'));
+        $next = $this->service->apply()['transaction'];
+        self::assertTrue($this->service->cancel($next)['success']);
+        self::assertFalse(ApplyService::rolledBackOnTimeout($next));
     }
 
     public function testPartialFailureAndFailedRecoveryRetry(): void

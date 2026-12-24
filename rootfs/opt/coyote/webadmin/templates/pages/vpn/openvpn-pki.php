@@ -72,7 +72,7 @@ $serverInstances = is_array($serverInstances ?? null) ? $serverInstances : [];
 
     <h4 style="margin-top: 1.5rem;">Generate Server Certificate</h4>
     <form method="post" action="/vpn/openvpn/pki/server-cert" class="form-inline">
-        <input type="text" name="name" required pattern="[a-zA-Z][a-zA-Z0-9_-]*" placeholder="server name">
+        <input type="text" name="name" required pattern="[a-zA-Z][a-zA-Z0-9_\-]*" placeholder="server name">
         <button type="submit" class="btn btn-primary">Generate Server Cert</button>
     </form>
 </div>
@@ -119,7 +119,7 @@ $serverInstances = is_array($serverInstances ?? null) ? $serverInstances : [];
 
     <h4 style="margin-top: 1.5rem;">Generate Client Certificate</h4>
     <form method="post" action="/vpn/openvpn/pki/client-cert" class="form-inline">
-        <input type="text" name="name" required pattern="[a-zA-Z][a-zA-Z0-9_-]*" placeholder="client name">
+        <input type="text" name="name" required pattern="[a-zA-Z][a-zA-Z0-9_\-]*" placeholder="client name">
         <button type="submit" class="btn btn-primary">Generate Client Cert</button>
     </form>
 </div>

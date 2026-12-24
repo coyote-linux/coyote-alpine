@@ -1,8 +1,8 @@
 <?php $pageTitle = 'Apply Configuration'; $page = 'apply'; ?>
 
 <?php
-$status = $status ?? ['pending' => false, 'remaining' => 0, 'hasChanges' => false];
-$hasChanges = $hasChanges ?? false;
+$status = $applyStatus;
+$hasChanges = $status['hasChanges'];
 ?>
 
 <?php if (($status['recovering'] ?? false)): ?>
@@ -56,7 +56,6 @@ $hasChanges = $hasChanges ?? false;
         <?php if (!$hasChanges && !$status['pending']): ?>
             <div class="alert alert-info">
                 <strong>No configuration changes pending.</strong>
-                <p>All changes have been applied and saved.</p>
             </div>
         <?php elseif ($hasChanges && !$status['pending']): ?>
             <div class="alert alert-warning">

@@ -30,15 +30,7 @@ class ApplyController extends BaseController
      */
     public function index(array $params = []): void
     {
-        $status = $this->applyService->getStatus();
-        $hasChanges = $this->configService->hasUncommittedChanges();
-
-        $this->render('pages/apply', [
-            'page' => 'apply',
-            'title' => 'Apply Configuration',
-            'status' => $status,
-            'hasChanges' => $hasChanges,
-        ]);
+        $this->render('pages/apply');
     }
 
     /**

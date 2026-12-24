@@ -38,7 +38,7 @@ $page = 'vpn';
                 id="name"
                 name="name"
                 required
-                pattern="[a-zA-Z][a-zA-Z0-9_-]*"
+                pattern="[a-zA-Z][a-zA-Z0-9_\-]*"
                 value="<?= htmlspecialchars($name) ?>"
             >
         </div>

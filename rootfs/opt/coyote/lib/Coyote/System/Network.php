@@ -158,7 +158,8 @@ class Network
         $routes = [];
         foreach ([4, 6] as $family) {
             $output = [];
-            exec("ip -j -{$family} route show table main 2>/dev/null", $output, $returnCode);
+            // FastCGI can resolve ip to BusyBox, which lacks JSON output.
+            exec("/sbin/ip -j -{$family} route show table main 2>/dev/null", $output, $returnCode);
             if ($returnCode !== 0) {
                 continue;
             }

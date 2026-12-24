@@ -78,12 +78,15 @@ and keyboard, waits for prompts with timeouts and removes temporary disks on exi
    the OpenRC boot checkpoint and confirm management access from the console.
    Verify HTTPS login, rejection of anonymous and missing-CSRF requests, the
    installed version and persistence of the hostname and access after reboot.
-   Compare the dashboard, service list, VPN cards and direct HTTPS requests
-   with the signed image's feature flags. Check that disabled actions leave no
-   draft and that release builds reject debug and ACME requests.
+   Check page titles, active navigation and the connected route on the
+   management interface. Compare the dashboard, service list, VPN cards
+   and direct HTTPS requests with the signed image's feature flags.
+   Check that disabled actions leave no draft and that release builds
+   reject debug and ACME requests.
 2. **Unattended recovery on the ISO install.** Apply a guarded hostname and DNS
    change, verify it went live, then send no requests for 65 seconds. Require
    the prior hostname and automatic DNS to return with no pending changes.
+   The session that viewed the countdown must see a single timeout notice.
 3. **Recovery on the USB install.** Create a saved backup from WebAdmin. Reset
    the installed disk through Rescue Mode and enroll new passwords. Restore
    the numbered backup at the console and confirm the change. Check the saved
@@ -99,6 +102,31 @@ and keyboard, waits for prompts with timeouts and removes temporary disks on exi
 `make test-boot` remains an interactive smoke test. The manual scenarios below
 cover additional cases such as multi-interface changes, real peer traffic and
 offline recovery edits.
+
+### Optional Chromium checks
+
+Set `COYOTE_TEST_BROWSER` to a Chrome or Chromium executable to run
+[browser regression checks](browser-regression.cjs) on the fresh ISO guest.
+The checks run during `test-qemu` and `release-gate`. A browser failure
+fails the selected target. Without the variable, the existing HTTPS and
+console tests run without a browser dependency.
+
+Use Node.js with `playwright-core` installed outside the image. The following
+example uses an isolated npm directory and runs from `build/`.
+
+```sh
+browser_tools=$(mktemp -d)
+npm install --prefix "$browser_tools" --ignore-scripts playwright-core@1.58.2
+NODE_PATH="$browser_tools/node_modules" COYOTE_TEST_BROWSER=/usr/bin/google-chrome \
+    make release-gate BASELINE_ISO=/path/to/older-installer.iso
+```
+
+The browser uses a disposable profile with the guest's self-signed public
+key accepted for that process. It signs in directly over HTTPS, opens each
+sidebar destination at desktop and phone widths, checks titles, active links,
+page width and access to the interface editor, and exercises native input
+validation without saving changes. See the [browser acceptance report](browser-acceptance.md)
+for the additional workflows and certificate trust limits.
 
 ### Optional features
 
@@ -197,10 +225,11 @@ the installed menus. Include a reset with an existing authorized SSH key.
 Expect fresh local enrollment and check that restoring the backup keeps
 the new credentials. A configured key-only system should still boot unattended.
 
-The isolated runs used BIOS guests, HTTPS form submissions, PHP CGI and
-scripted console input. Interactive browser acceptance, physical hardware,
-UEFI, power loss before the initramfs runs and the public update service
-require separate qualification. ACME remains disabled pending staging tests.
+The automated runs used BIOS guests, HTTPS form submissions, PHP CGI and
+scripted console input. The [interactive browser checks](browser-acceptance.md)
+record separate WebAdmin results and remaining coverage. Physical hardware, UEFI,
+power loss before the initramfs runs and the public update service require
+separate qualification. ACME remains disabled pending staging tests.
 
 ### WebAdmin TLS startup
 

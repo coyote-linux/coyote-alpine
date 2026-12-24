@@ -84,7 +84,7 @@ $forcePasswordChange = $forcePasswordChange ?? false;
         <form method="post" action="/system">
             <div class="form-group">
                 <label for="hostname">Hostname</label>
-                <input type="text" id="hostname" name="hostname" value="<?= htmlspecialchars($hostname ?? 'coyote') ?>" required pattern="[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?" title="Valid hostname (letters, numbers, hyphens)">
+                <input type="text" id="hostname" name="hostname" value="<?= htmlspecialchars($hostname ?? 'coyote') ?>" required pattern="[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?" title="Valid hostname (letters, numbers, hyphens)">
             </div>
             <div class="form-group">
                 <label for="domain">Domain</label>

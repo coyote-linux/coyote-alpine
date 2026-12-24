@@ -37,6 +37,7 @@ img {
 /* Sidebar */
 .sidebar {
     width: 220px;
+    overflow-y: auto;
     background: var(--bg-medium);
     padding: 1rem;
     display: flex;
@@ -136,6 +137,7 @@ img {
 /* Main Content */
 .content {
     flex: 1;
+    min-width: 0;
     margin-left: 220px;
     padding: 2rem;
     line-height: 1.45;
@@ -149,6 +151,7 @@ img {
 }
 
 .content-header h1 {
+    overflow-wrap: anywhere;
     font-size: 1.75rem;
     font-weight: 600;
     margin: 0;
@@ -202,15 +205,14 @@ img {
     .sidebar-overlay.active {
         display: block;
     }
-    
-    .dashboard-grid {
-        grid-template-columns: 1fr;
-    }
 }
 
 
 /* Cards */
 .card {
+    /* Keep wide data tables scrollable within their own grid cell. */
+    min-width: 0;
+    overflow-x: auto;
     background: var(--bg-medium);
     border-radius: 8px;
     padding: 1.5rem;
@@ -233,11 +235,24 @@ img {
 /* Dashboard Grid */
 .dashboard-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
     gap: 1rem;
 }
 
 /* Tables */
+.table-scroll {
+    overflow-x: auto;
+}
+
+.table-scroll:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.ssl-current-info code {
+    overflow-wrap: anywhere;
+}
+
 table {
     width: 100%;
     border-collapse: collapse;
@@ -507,7 +522,7 @@ a:not(.btn):visited {
 /* MRTG Graph Placeholders */
 .graph-container {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
     gap: 1rem;
     margin-top: 1rem;
 }
@@ -614,6 +629,7 @@ a:not(.btn):visited {
 .form-actions {
     margin-top: 1.5rem;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.75rem;
 }

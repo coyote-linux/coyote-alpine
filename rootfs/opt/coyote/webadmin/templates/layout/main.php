@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="csrf-token" content="<?= htmlspecialchars((string)($csrfToken ?? '')) ?>">
     <title><?= htmlspecialchars($pageTitle ?? 'Coyote Linux') ?></title>
+    <link rel="icon" href="/assets/img/logo.png">
     <link rel="stylesheet" href="/assets/css/style.css">
 </head>
 <body>
@@ -51,6 +52,10 @@
             <h1><?= htmlspecialchars($pageTitle ?? 'Dashboard') ?></h1>
         </header>
 
+        <?php if ($timedOut): ?>
+            <div class="alert alert-warning" role="alert">Confirmation timed out. The previous configuration was restored.</div>
+        <?php endif; ?>
+
         <?php foreach ($this->getFlashMessages() as $flash): ?>
             <div class="alert alert-<?= htmlspecialchars($flash['type']) ?>" data-auto-dismiss="5000">
                 <?= htmlspecialchars($flash['message']) ?>
@@ -58,13 +63,7 @@
         <?php endforeach; ?>
 
         <div class="content-body">
-            <?php
-            // Include the page template
-            $pageTemplate = $this->templatesPath . '/' . $template . '.php';
-            if (file_exists($pageTemplate)) {
-                include $pageTemplate;
-            }
-            ?>
+            <?= $pageContent ?>
         </div>
     </main>
 

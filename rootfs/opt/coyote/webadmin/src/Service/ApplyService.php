@@ -19,6 +19,7 @@ use Throwable;
 class ApplyService
 {
     private const TIMEOUT = 60;
+    private const LAST_TIMEOUT = '/last-apply-timeout.json';
 
     public function __construct(
         private ConfigService $config = new ConfigService(),
@@ -175,9 +176,36 @@ class ApplyService
                 return;
             }
             if (($state['retry_at'] ?? 0) <= hrtime(true)) {
-                $this->restore($state, $state['discard'] ?? true);
+                if ($state['phase'] === 'pending') {
+                    // Keep the cause if restoration fails and needs a retry.
+                    $state['expired'] = true;
+                }
+                $result = $this->restore($state, $state['discard'] ?? true);
+                if ($result['success'] && !empty($state['expired'])) {
+                    // Publish only the ID, after the rollback has completed.
+                    // A notification failure must never restart recovery.
+                    try {
+                        (new ConfigWriter())->write(ConfigLock::runningDir() . self::LAST_TIMEOUT, ['id' => $state['id']]);
+                    } catch (Throwable $error) {
+                        syslog(LOG_WARNING, 'Could not record configuration timeout: ' . $error->getMessage());
+                    }
+                }
             }
         });
+    }
+
+    public static function rolledBackOnTimeout(string $transaction): bool
+    {
+        $path = ConfigLock::runningDir() . self::LAST_TIMEOUT;
+        if (!is_file($path)) {
+            return false;
+        }
+        try {
+            return ((new ConfigLoader())->load($path)['id'] ?? null) === $transaction;
+        } catch (Throwable $error) {
+            syslog(LOG_WARNING, 'Could not read configuration timeout: ' . $error->getMessage());
+            return false;
+        }
     }
 
     private function failedApply(array $state, string $reason, bool $discard = false): array

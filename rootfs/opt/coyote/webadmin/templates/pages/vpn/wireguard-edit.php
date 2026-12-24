@@ -32,7 +32,7 @@ $page = 'vpn';
                 id="name"
                 name="name"
                 required
-                pattern="[a-zA-Z][a-zA-Z0-9_-]{0,14}"
+                pattern="[a-zA-Z][a-zA-Z0-9_\-]{0,14}"
                 placeholder="wg0"
                 value="<?= htmlspecialchars($name) ?>"
             >
