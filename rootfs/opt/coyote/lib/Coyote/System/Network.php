@@ -2,6 +2,8 @@
 
 namespace Coyote\System;
 
+use Coyote\Config\BridgeConfig;
+
 /**
  * Network configuration and management.
  */
@@ -270,6 +272,14 @@ class Network
         }
 
         return $interfaces;
+    }
+
+    /** Firewall and NAT editors include staged bridges and exclude their ports. */
+    public function routedInterfaces(array $configured): array
+    {
+        $bridges = BridgeConfig::bridges($configured);
+        $links = array_diff_key($this->getInterfaces(), BridgeConfig::ports($bridges));
+        return array_keys($links + $bridges);
     }
 
     /**

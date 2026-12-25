@@ -5,6 +5,10 @@ cd "$(dirname "$0")/../rootfs/opt/coyote"
 unshare --user --map-root-user --net --mount -- bash -euo pipefail <<'NET'
 mount --make-rprivate /
 mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /var/log
+# Apply the same namespace defaults when the host has br_netfilter loaded.
+source ../../etc/init.d/coyote-init
+prepare_bridge_filter
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ip link add test0 type dummy
@@ -39,10 +43,19 @@ function runIp(string $args): string
 // sysctl in this disposable namespace. No daemons or module management.
 $executor = new class extends PrivilegedExecutor {
     public array $calls = [];
+    public ?array $failBridge = null;
     public function execute(string $command, array $args = [], string $content = ''): array
     {
         ApplyPolicy::decode(json_encode([$command, $args, $content]));
         $this->calls[] = implode(' ', [$command, ...$args]);
+        if ($command === 'bridge') {
+            if ($this->failBridge === $args) {
+                $this->failBridge = null;
+                return ['success' => false, 'output' => 'injected failure', 'code' => 1];
+            }
+            $args = Coyote\System\BridgeLinks::command($args);
+            $command = 'ip';
+        }
         $status = 0;
         $output = [];
         if (in_array($command, ['ip', 'sysctl'], true)) {
@@ -122,10 +135,7 @@ check(str_contains(runIp('link show test0'), $mac), 'Original MAC not restored')
 $apply($initial, $without);
 $verifyRoutes();
 check(str_contains(runIp('link show test0.42'), 'UP'), 'Rollback omitted VLAN');
-$unsupported = $initial;
-$unsupported['network']['interfaces'][0]['type'] = 'bridge';
-$executor->calls = [];
-check(!$network->apply($unsupported, $initial)['success'] && !$executor->calls, 'Bridge request mutated networking');
-echo "Route, link, VLAN, metric, MAC restoration, rollback and bridge checks passed\n";
+echo "Route, link, VLAN, metric, MAC restoration and rollback checks passed\n";
+require '../../../tests/network-bridges.php';
 PHP
 NET

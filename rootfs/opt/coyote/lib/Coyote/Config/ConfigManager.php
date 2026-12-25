@@ -260,6 +260,11 @@ class ConfigManager
             if ((file_exists($pending) || is_link($pending)) && !unlink($pending)) {
                 throw new \RuntimeException('Cannot cancel pending recovery edit');
             }
+            // Reset stops unattended CA requests. Keep the existing HTTPS identity.
+            $ssl = $this->persistentPath . '/ssl';
+            if (is_link($ssl) || (is_file("$ssl/acme.json") && !unlink("$ssl/acme.json"))) {
+                throw new \RuntimeException('Cannot disable automatic certificate renewal');
+            }
             $this->writer->write($this->persistentPath . '/system.json', $defaults);
             return $this->readPersistent()->toArray() === $defaults;
         });

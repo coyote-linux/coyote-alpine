@@ -6,6 +6,7 @@
 use Coyote\System\Network;
 use Coyote\System\Subsystem\NetworkSubsystem;
 use Coyote\Config\ConfigManager;
+use Coyote\Config\BridgeConfig;
 
 /**
  * Display the network menu.
@@ -17,6 +18,7 @@ function networkMenu(): void
         'routes' => ['label' => 'Static Routes'],
         'dns' => ['label' => 'DNS Settings'],
         'hostname' => ['label' => 'Hostname'],
+        'bridges' => ['label' => 'Ethernet Bridges'],
     ];
 
     while (true) {
@@ -39,6 +41,9 @@ function networkMenu(): void
             case 'hostname':
                 configureHostname();
                 break;
+            case 'bridges':
+                configureBridges();
+                break;
         }
     }
 }
@@ -53,6 +58,8 @@ function configureInterfaces(): void
         $interfaces = $network->getInterfaces();
         unset($interfaces['lo']);
         $configured = getConfiguredInterfaceMap();
+        $bridges = BridgeConfig::bridges($configured);
+        $interfaces = array_diff_key($interfaces, $bridges, BridgeConfig::ports($bridges));
         $items = [];
         foreach ($interfaces as $name => $info) {
             $state = $info['state'] ?? 'unknown';
@@ -108,6 +115,9 @@ function configureInterface(string $name, array $current, ?array $configured = n
         'disable' => ['label' => 'Disable Interface'],
     ];
 
+    if ($configured !== null) {
+        $items['remove'] = ['label' => 'Remove Interface Configuration'];
+    }
     $choice = showMenu($items, 'Configuration Type');
 
     if ($choice === null) {
@@ -185,6 +195,13 @@ function configureInterface(string $name, array $current, ?array $configured = n
 
             break;
 
+        case 'remove':
+            if ($ifIndex !== null) {
+                array_splice($interfaces, $ifIndex, 1);
+                $config->set('network.interfaces', $interfaces);
+            }
+            break;
+
         case 'disable':
             $ifConfig = [
                 'name' => $name,
@@ -211,6 +228,60 @@ function configureInterface(string $name, array $current, ?array $configured = n
     }
 
     waitForEnter();
+}
+
+/** Use the same shared Apply transaction and countdown as interface changes. */
+function configureBridges(): void
+{
+    $manager = new ConfigManager();
+    while (true) {
+        $config = $manager->loadRunning() ?? $manager->readPersistent();
+        $original = $config->toArray();
+        $interfaces = $config->get('network.interfaces', []);
+        $bridges = BridgeConfig::bridges($interfaces);
+        $items = ['add' => ['label' => 'Add a bridge']];
+        foreach ($bridges as $name => $bridge) {
+            $items[$name] = ['label' => $name . ' - ' . implode(', ', $bridge['members'])];
+        }
+        $choice = showMenu($items, 'Ethernet Bridges');
+        if ($choice === null) {
+            return;
+        }
+        $bridge = $bridges[$choice] ?? [];
+        $action = $bridge ? showMenu([
+            'edit' => ['label' => 'Edit ports and addresses'],
+            'delete' => ['label' => 'Remove bridge and release ports'],
+        ], $choice) : 'add';
+        if ($action === null) {
+            continue;
+        }
+        if ($action === 'delete') {
+            $config->set('network.interfaces', array_values(array_filter($interfaces,
+                static fn($iface) => $iface['name'] !== $choice)));
+        } else {
+            showInfo('Only join trusted ports. Traffic between ports can bypass routed firewall rules.');
+            $name = $bridge['name'] ?? prompt('Bridge name (e.g. br0)');
+            if (!$bridge && isset($bridges[$name])) {
+                showError('Bridge already exists. Select it to edit.');
+                waitForEnter();
+                continue;
+            }
+            $ports = prompt('Unconfigured Ethernet ports, comma separated', implode(',', $bridge['members'] ?? []));
+            $addresses = prompt('Static CIDRs, comma separated (- for Layer 2 only)', implode(',', $bridge['addresses'] ?? []));
+            try {
+                BridgeConfig::save($config, $name, preg_split('/[,\s]+/', $ports, -1, PREG_SPLIT_NO_EMPTY),
+                    $addresses === '-' ? '' : $addresses);
+            } catch (InvalidArgumentException $error) {
+                showError($error->getMessage());
+                waitForEnter();
+                continue;
+            }
+        }
+        if (confirm('Apply and save these bridge changes?')) {
+            applyConsoleConfig($config, $original);
+        }
+        waitForEnter();
+    }
 }
 
 /**

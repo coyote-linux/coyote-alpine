@@ -94,6 +94,9 @@ if [ "$destination" = "$config_file" ]; then
         chmod 640 "$temporary" || fail 'Cannot set factory configuration permissions.'
     fi
     rm -f "$pending" || fail 'Cannot clear pending configuration edit.'
+    if [ -L "$config_dir/ssl" ] || ! rm -f "$config_dir/ssl/acme.json"; then
+        fail 'Cannot disable automatic certificate renewal.'
+    fi
 fi
 mv -fT "$temporary" "$destination" || fail 'Cannot install configuration file.'
 temporary=

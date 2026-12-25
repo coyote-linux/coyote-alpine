@@ -83,6 +83,19 @@ try {
     check($applied[3] === [], 'Last route not deleted');
     echo "Console add, edit, cancellation and final route deletion passed\n";
 
+    $section = 'network.interfaces';
+    $applied = [];
+    $choices = ['add', 'br0', 'edit', 'br0', 'delete', 'br0', 'delete', null];
+    $answers = ['br0', 'eth1,eth2', '192.0.2.1/24,2001:db8::1/64', 'eth1', '-'];
+    $confirmations = [true, true, false, true];
+    configureBridges();
+    check(!$choices && !$answers && !$confirmations && count($applied) === 3, 'Wrong bridge confirmation flow');
+    check($applied[0][0]['members'] === ['eth1', 'eth2'] && count($applied[0][0]['addresses']) === 2,
+        'Console bridge add failed');
+    check($applied[1][0]['members'] === ['eth1'] && $applied[1][0]['addresses'] === [] && $applied[2] === [],
+        'Console bridge edit or removal failed');
+    echo "Console bridge creation, edit, cancellation and deletion passed\n";
+
     (new ConfigWriter())->write(RUNNING, [
         'system' => ['hostname' => 'test'],
         'network' => ['interfaces' => [['name' => 'eth0', 'type' => 'dhcp']]],

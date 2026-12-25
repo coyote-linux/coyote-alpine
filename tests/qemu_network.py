@@ -90,16 +90,18 @@ class Peer:
 
 
 @contextmanager
-def peer(role, kernel, image, mac, link):
+def peer(role, kernel, image, mac, link, spare):
     args = [
         'qemu-system-x86_64', '-machine', 'pc', '-m', '768', *acceleration(),
         '-display', 'none', '-monitor', 'none', '-no-reboot', '-serial', 'stdio',
         '-kernel', kernel, '-initrd', image, '-append', 'quiet loglevel=0 console=ttyS0 rdinit=/peer-init',
         '-netdev', f'socket,id=link,fd={link.fileno()}',
         '-device', f'virtio-net-pci,netdev=link,mac={mac}',
+        '-netdev', f'socket,id=spare,fd={spare.fileno()}',
+        '-device', f'virtio-net-pci,netdev=spare,mac={mac.replace(":02:", ":03:")}',
     ]
     host, guest = socket.socketpair()
-    with host, guest, subprocess.Popen(args, stdin=guest, stdout=guest, pass_fds=(link.fileno(),)) as proc:
+    with host, guest, subprocess.Popen(args, stdin=guest, stdout=guest, pass_fds=(link.fileno(), spare.fileno())) as proc:
         guest.close()
         try:
             client = Peer(role, host)
@@ -113,13 +115,16 @@ def peer(role, kernel, image, mac, link):
 @contextmanager
 def topology(kernel, image):
     with ExitStack() as stack:
-        links, clients = [], []
+        links, spares, clients = [], [], []
         for role, mac in [('LAN', LAN_MAC), ('WAN', '52:54:00:00:02:02')]:
             router, client = socket.socketpair()
             links.append(stack.enter_context(router))
             stack.enter_context(client)
-            clients.append(stack.enter_context(peer(role, kernel, image, mac, client)))
-        yield links, *clients
+            router_spare, spare = socket.socketpair()
+            spares.append(stack.enter_context(router_spare))
+            stack.enter_context(spare)
+            clients.append(stack.enter_context(peer(role, kernel, image, mac, client, spare)))
+        yield links + spares, *clients
 
 
 def saved(web):
@@ -557,6 +562,77 @@ def check_editors(vm, web, lan, wan, features):
     logging.info('CLI grant, WebAdmin source change and deletion passed')
 
 
+def expect_syslog(web, wan, protocol):
+    # A read-only request emits a distinct, nonsecret helper audit record.
+    # Clear both collectors so a stale record cannot satisfy the next step.
+    wan.run(': >/tmp/tcp-log; : >/tmp/udp-log')
+    web.request('/certificates')
+    if protocol:
+        wan.run(f'until grep -q webadmin-acme /tmp/{protocol}-log; do sleep 0.1; done', timeout=8)
+    time.sleep(0.3)
+    for other in {'tcp', 'udp'} - {protocol}:
+        wan.run(f'kill -0 $(cat /tmp/{other}.pid); ! grep -q webadmin-acme /tmp/{other}-log')
+
+
+def set_syslog(web, wan, protocol):
+    config = saved(web)
+    settings = dict(remote_enabled=bool(protocol), remote_host=SERVER,
+                    remote_port=5514, remote_protocol=protocol or 'udp')
+    fields = {'syslog_' + key: val for key, val in settings.items()}
+    fields['syslog_remote_enabled'] = int(bool(protocol))
+    post(web, '/system/syslog', data=fields)
+    config['services'].setdefault('syslog', {}).update(settings)
+    apply_draft(web, config)
+    expect_syslog(web, wan, protocol)
+
+
+def start_syslog(web, wan):
+    for protocol in ('tcp', 'udp'):
+        wan.run(f'php /syslog.php {protocol} >/tmp/{protocol}.err 2>&1 & echo $! >/tmp/{protocol}.pid; '
+                f'until test -f /tmp/{protocol}-ready; do kill -0 $!; sleep 0.05; done')
+    set_syslog(web, wan, 'tcp')
+    logging.info('WebAdmin TCP remote log delivery passed')
+
+
+def bridge_traffic(lan):
+    # A separate cable from each peer to the two spare router ports. Allow
+    # STP to finish listening/learning. No L3 forwarding or gateway involved.
+    lan.run('until ping -I eth1 -c 1 -W 1 203.0.113.12 >/dev/null; do sleep 0.2; done', timeout=18)
+
+
+def add_bridge(web, lan, wan):
+    for peer, addr in [(lan, '203.0.113.11'), (wan, '203.0.113.12')]:
+        peer.run(f'ip addr add {addr}/24 dev eth1; ip link set eth1 up')
+    config = saved(web)
+    form = web.request('/network/bridge').text
+    if not all(f'value="{port}"' in form for port in ('eth3', 'eth4')):
+        raise RuntimeError('Unused bridge ports missing from WebAdmin')
+    post(web, '/network/bridge', data={'name': 'br0', 'original': '', 'members[]': ['eth3', 'eth4'],
+                                       'addresses': '203.0.113.1/24'})
+    config['network']['interfaces'].append(dict(name='br0', type='bridge', members=['eth3', 'eth4'],
+                                               addresses=['203.0.113.1/24']))
+    apply_draft(web, config)
+    bridge_traffic(lan)
+    logging.info('WebAdmin bridge joined the spare Ethernet links')
+
+
+def remove_bridge(web, lan):
+    bridge_traffic(lan)
+    config = saved(web)
+    for cancel in (True, False):
+        post(web, '/network/interface/br0/delete', data={})
+        transaction = apply_draft(web, config, trial=True)
+        lan.run('! ping -I eth1 -c 1 -W 2 203.0.113.12')
+        if cancel:
+            post(web, '/apply/cancel', data={'transaction': transaction})
+            bridge_traffic(lan)
+        else:
+            post(web, '/apply/confirm', data={'transaction': transaction})
+            if any(link['name'] == 'br0' for link in saved(web)['network']['interfaces']):
+                raise RuntimeError('Removed bridge persisted')
+    logging.info('Cold boot, live bridge deletion, rollback and confirmed removal passed')
+
+
 def exercise(disk, kernel, login):
     features = json.loads((Path(os.environ['ROOTFS_DIR']) / 'etc/coyote/features.json').read_text())['features']
     listeners = features['load_balancer'] or features['vpn']['openvpn']
@@ -576,11 +652,18 @@ def exercise(disk, kernel, login):
             if listeners:
                 prepare_listeners(web, lan, wan, features)
             check_editors(vm, web, lan, wan, features)
+            start_syslog(web, wan)
+            add_bridge(web, lan, wan)
             assign_certificate(web, cert, key)
             web.reboot(vm)
         with boot(disk, links=links) as vm:
             web = login(vm, False)
             check_certificate(web, cert)
+            expect_syslog(web, wan, 'tcp')
+            set_syslog(web, wan, 'udp')
+            set_syslog(web, wan, None)
+            logging.info('Cold boot TCP logging, live UDP switch and remote log shutdown passed')
+            remove_bridge(web, lan)
             lease(lan, CLIENT)
             check_traffic(lan, wan)
             check_vpn(wan, vpn)

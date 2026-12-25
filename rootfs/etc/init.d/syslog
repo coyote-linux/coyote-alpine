@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+# OpenRC reads the service variables below.
+# shellcheck shell=sh disable=SC2034
+description="Message logging system"
+
+# OpenRC remembers the executable and pidfile used at start, so a restart
+# stops the previous daemon even after conf.d/syslog selects a different one.
+start_stop_daemon_args="-g wheel -k 027"
+if [ -n "${SYSLOG_TCP_HOST:-}" ]; then
+    export SYSLOG_TCP_HOST SYSLOG_TCP_PORT
+    command="/usr/sbin/rsyslogd"
+    pidfile="/run/rsyslogd.pid"
+    command_args="-i $pidfile -f /etc/rsyslog.conf"
+else
+    command="/sbin/syslogd"
+    command_args="${SYSLOGD_OPTS} -n"
+    pidfile="/run/syslogd.pid"
+    command_background=true
+fi
+
+depend() {
+    need clock hostname localmount
+    provide logger
+}

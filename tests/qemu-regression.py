@@ -182,6 +182,10 @@ class Web:
             self.request('/loadbalancer/settings', 404, data={})
             self.request('/services/haproxy/start', 404, data={})
         self.request('/debug', 404)
+        page = self.request('/certificates').text
+        check('Test staging' in page and 'Automatic renewal is off.' in page, 'ACME controls unavailable')
+        self.request('/certificates/acme', 302, data={'action': 'issue', 'domain': 'router.test', 'agree': '1'})
+        check('Complete a staging test' in self.request('/certificates').text, 'Issued without staging')
         self.request('/certificates/acme', 404)
         self.request('/certificates/acme/register', 404, data={})
         self.request('/api/loadbalancer/stats', 410)

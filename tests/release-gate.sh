@@ -89,9 +89,9 @@ required() {
 if [[ $mode == test-release || $mode == release-gate ]]; then
     # Keep discovery for new suites, but don't silently lose coverage if a
     # required script is missing from a checkout or source distribution.
-    for test in tests/{api,boot-services,certificate,config-backup,config-recovery,console-status,dhcp}-test.sh \
+    for test in tests/{acme,api,boot-services,certificate,config-backup,config-recovery,console-status,dhcp}-test.sh \
         tests/{feature-flags,firmware-boot,firmware-runtime,haproxy,installer-safety,kernel-build}-test.sh \
-        tests/{network-forwarding,network-routes,privilege-helper,vpn-activation}-test.sh \
+        tests/{network-forwarding,network-routes,privilege-helper,syslog,vpn-activation}-test.sh \
         tests/{auth,network-console}-test.php; do
         [[ -s $test ]] || fail "Missing required test $test"
     done

@@ -37,7 +37,7 @@ firmware, update archive and both installers. Re-run after any rebuild.
 - For `test-release`, install the dependencies listed under individual tests.
   Set `PHPUNIT` to the path of a PHPUnit 11 executable or wrapper if it is
   outside `PATH`. It must pass through the arguments, normal summary and exit
-  status. The HAProxy privilege test requires working `unshare --map-auto`.
+  status. The HAProxy and ACME tests require working `unshare --map-auto`.
 - For `test-network` and `test-qemu`, install `qemu-system-x86_64` with PC BIOS,
   user networking and socket networking, `mtools`, `xorriso`, GNU `cpio`,
   `find` and Python 3 with `requests` and `urllib3`. Supply the candidate
@@ -88,7 +88,7 @@ and keyboard, waits for prompts with timeouts and removes temporary disks on exi
    management interface. Compare the dashboard, service list, VPN cards
    and direct HTTPS requests with the signed image's feature flags.
    Check that disabled actions leave no draft and that release builds
-   reject debug and ACME requests.
+   reject debug requests and production ACME issuance without staging.
 2. **Unattended recovery on the ISO install.** Apply a guarded hostname and DNS
    change, verify it went live, then send no requests for 65 seconds. Require
    the prior hostname and automatic DNS to return with no pending changes.
@@ -122,7 +122,8 @@ DNS servers or Internet access are needed.
 |---|---|---|
 | Management | `eth0` via DHCP | Restricted QEMU user network, HTTPS on a random host loopback port |
 | LAN | `eth1` at `192.0.2.1/24` | DHCP client, TCP and UDP responder, two HTTP backends |
-| WAN | `eth2` at `198.51.100.1/24` | DNS upstream, VPN peer and test client at `.2` with a second address `.3` |
+| WAN | `eth2` at `198.51.100.1/24` | DNS upstream, log collector, VPN peer and test client at `.2` with a second address `.3` |
+| Bridge | `eth3` and `eth4` joined by `br0` | Second interfaces on the two peers at `203.0.113.11` and `203.0.113.12` |
 
 Each data link is a separate Unix socket pair. The peers have no direct
 connection. The harness enrolls at the console, downloads the saved
@@ -131,6 +132,12 @@ WebAdmin restore. DNS forwarding and router service permissions use their
 own forms and CLI editors. The harness checks the resulting saved settings
 and makes fresh connections across the live router.
 
+- Send a WebAdmin audit event over TCP to the WAN collector. Verify delivery
+  again after cold boot and switch to UDP. Disable forwarding and check that
+  neither collector receives the next event.
+- Join the spare ports using WebAdmin. Verify peer traffic across the bridge
+  after Spanning Tree converges and after reboot. Remove the bridge, check
+  isolation, cancel to restore traffic and repeat with confirmation.
 - Obtain a lease, verify its gateway and resolver, change the pool, add and
   remove the last reservation, then force a renewal. Require the DHCP client
   renewal hook to report the reserved address and correct options.
@@ -197,9 +204,12 @@ The browser uses a disposable profile with the guest's self-signed public
 key accepted for that process. It signs in directly over HTTPS, opens each
 sidebar destination at desktop and phone widths, checks titles, active links,
 page width and access to the interface editor, and exercises native input
-validation. At phone width it checks DNS trust validation, stages DNS
-settings, adds, edits and deletes a router service permission, then discards
-the draft and checks that forwarding is still disabled. See the
+validation. At phone width it checks that ACME requires agreement and
+staging, the bridge editor excludes the configured management link, and
+the draft retains the TCP syslog selection. It also checks DNS trust
+validation, stages DNS settings, adds, edits and deletes a router service
+permission, then discards the draft and checks that forwarding is still
+disabled. See the
 [browser acceptance report](browser-acceptance.md) for the additional
 workflows and certificate trust limits.
 
@@ -276,14 +286,30 @@ Use isolated guests, test keys and disposable virtual disks. Keep a local consol
 
 Give two guests separate management links and a second NIC on the same private network. Use disposable credentials and certificates. Keep their clocks synchronized. Restrict test service rules to the private link. Reboot from the installed disks after saving each configuration that should persist.
 
-1. **Network and NAT.** Resave the installer gateway. Add, edit and remove the final IPv4 and IPv6 routes. Compare `ip addr`, `ip -d link` and both route tables after Apply, rollback and reboot. Check that bridge membership is refused. Exercise a TCP and UDP forward from an allowed address and interface, then check denied sources and removal. The network scripts above exercise real kernel routes, links, nftables and packets in namespaces.
+1. **Network and NAT.** Resave the installer gateway. Add, edit and remove the final IPv4 and IPv6 routes. Compare `ip addr`, `ip -d link` and both route tables after Apply, rollback and reboot. Check that duplicate or already configured bridge ports are refused. Exercise a TCP and UDP forward from an allowed address and interface, then check denied sources and removal. The network scripts above exercise real kernel routes, links, nftables and packets in namespaces.
 2. **DHCP and DNS.** Give the second guest a DHCP lease. Change the range, add a reservation and remove the last reservation. Renew after each change. Run `/opt/coyote/bin/dhcp-lease-sync` twice and compare the lease file on the configuration volume with the live file. Restart both guests and verify the client ID and address. Disable DHCP and check for offers. In DHCP-only mode verify that dnsmasq listens on UDP 67 and has no TCP or UDP listener on 53. Enable DNS forwarding on the private link with a controlled upstream. Resolve a test record, switch the client's static resolver on and off twice and verify the answering server each time. Disable forwarding and verify the port and firewall rules close.
-3. **Services and status.** Compare `coyote-cli version` with the installed build. Check CLI and console status against `nft list ruleset`, `ss -ltunp` and OpenRC. Verify the SSH port and ACL together, stable host key fingerprints, key mode 0600, timezone and delivery to a UDP log collector. Enable and disable NTP at the console and check each state after boot. On a clone, configure DHCP on an absent interface. Verify a logged failure, stopped `coyote-services` and `coyote-boot-success`, and a reachable WebAdmin for repair.
+3. **Services and status.** Compare `coyote-cli version` with the installed build. Check CLI and console status against `nft list ruleset`, `ss -ltunp` and OpenRC. Verify the SSH port and ACL together, stable host key fingerprints, key mode 0600, timezone and delivery to UDP and TCP log collectors. Enable and disable NTP at the console and check each state after boot. On a clone, configure DHCP on an absent interface. Verify a logged failure, stopped `coyote-services` and `coyote-boot-success`, and a reachable WebAdmin for repair.
 4. **WebAdmin and certificates.** Check public health and anonymous rejection of protected settings. Sign in over HTTPS, check both protected status endpoints and require 403 on a change without the session CSRF token. Upload a certificate and matching key separately and assign it. Compare the uploaded and served SHA-256 fingerprints across reboot and verify the stored PEM is root-only. The packaged certificate test also exercises a failed reload and manual renewal.
 5. **VPN and HAProxy.** Allow only the test peers and required protocols. Exchange WireGuard keys, use separate OpenVPN identities and test IPsec with both a shared secret and distinct CA-issued peer certificates. Check traffic in both directions, saved instances after reboot, reconnection or explicit initiation as configured, then removal. Apply a settings-only HAProxy change, confirm the statistics socket is on loopback and compare status after reboot. Run the HAProxy script for multi-backend routing, failover, TLS and rollback.
 6. **Recovery.** Select Rescue on the installer and check for a shell. On an installed disk select Rescue and check that the recovery menu opens directly. Exercise unavailable Upgrade, Cancel and Back without writing a disk.
 
 ## Image audit and qualification limits
+
+On 2026-12-24 the bridge, remote logging and certificate changes were tested
+on private images built from `423e4a3` plus the changes under test, with
+Linux 7.4.0, Alpine 3.23.8 and .NET off. The firmware SHA-256 prefixes
+distinguish these fixtures from earlier tests that reused the build numbers.
+
+- Full 4.0.204 (`0103f7427d0a`) passed `make release-gate` with Chrome,
+  95 PHPUnit tests, 578 assertions and all 21 standalone suites. The
+  upgrade and rollback tests used a private 4.0.202 ISO. Separate reruns
+  covered expired staging approval, an untrusted issuer and TCP logging
+  across a cold boot.
+- The full image and reduced 4.0.205 (`3b750b8fef77`, no VPN or HAProxy)
+  both passed `make test-network`, including bridged traffic after reboot,
+  removal, rollback and TCP log delivery before and after reboot. Both also
+  passed isolated logging and [Pebble ACME](#acme-validation) tests. The
+  ACME tests used a private CA and simulated configuration remounts.
 
 On 2026-12-24 the service editors passed the full release gate with Chrome
 on private build 4.0.209, upgrading from a private 4.0.205 fixture. The
@@ -332,7 +358,25 @@ The automated runs used BIOS guests, HTTPS form submissions, PHP CGI and
 scripted console input. The [interactive browser checks](browser-acceptance.md)
 record separate WebAdmin results and remaining coverage. Physical hardware, UEFI,
 power loss before the initramfs runs and the public update service require
-separate qualification. ACME remains disabled pending staging tests.
+separate qualification.
+
+### ACME validation
+
+The release gate exercises the temporary HTTP listener, a test issuer,
+the renewal timer and WebAdmin certificate deployment with isolated Alpine
+service accounts. It simulates configuration remounts. For a full protocol
+test, supply a local static [Pebble](https://github.com/letsencrypt/pebble)
+binary (tested with v2.10.3) and run from the repository root.
+
+```sh
+PEBBLE=/path/to/pebble tests/acme-test.sh
+```
+
+This mode uses the packaged ACME client. Only the test namespace redirects
+the two CA URLs to Pebble and trusts its temporary CA. It requires HTTP-01
+validation, checks a short-lived certificate and exercises a failed reload
+before renewing successfully. Public Let's Encrypt staging and DNS reachability
+must still be verified for each deployment.
 
 ### WebAdmin TLS startup
 

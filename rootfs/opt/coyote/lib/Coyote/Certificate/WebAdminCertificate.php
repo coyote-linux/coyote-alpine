@@ -12,7 +12,24 @@ final class WebAdminCertificate
     private const DIRECTORY = '/mnt/config/ssl';
     private const PEM = self::DIRECTORY . '/server.pem';
 
-    public static function install(string $pem): void
+    public const RENEWAL = self::DIRECTORY . '/acme.json';
+
+    public static function disableRenewal(): void
+    {
+        if (!is_file(self::RENEWAL)) {
+            return;
+        }
+        self::remount('rw');
+        try {
+            if (!unlink(self::RENEWAL)) {
+                throw new RuntimeException('Cannot disable automatic renewal');
+            }
+        } finally {
+            self::remount('ro');
+        }
+    }
+
+    public static function install(string $pem, ?array $renewal = null): void
     {
         if (posix_geteuid() !== 0) {
             throw new RuntimeException('Certificate installation requires the privileged helper');
@@ -46,7 +63,7 @@ final class WebAdminCertificate
             if (!$previous || self::servedFingerprint() !== $previous) {
                 throw new RuntimeException('Cannot confirm the current WebAdmin certificate on HTTPS');
             }
-            self::replace($pem, $expected, $previous);
+            self::replace($pem, $expected, $previous, $renewal);
         } finally {
             fclose($lock);
         }
@@ -90,23 +107,31 @@ final class WebAdminCertificate
         return openssl_x509_fingerprint($certificates[0], 'sha256');
     }
 
-    private static function replace(string $pem, string $expected, string $previous): void
+    private static function stage(string $path, string $data): void
+    {
+        $file = fopen($path, 'xb');
+        if (!$file) {
+            throw new RuntimeException('Cannot stage WebAdmin certificate files');
+        }
+        try {
+            if (!chmod($path, 0600) || fwrite($file, $data) !== strlen($data) || !fsync($file)) {
+                throw new RuntimeException('Cannot write WebAdmin certificate files');
+            }
+        } finally {
+            fclose($file);
+        }
+    }
+
+    private static function replace(string $pem, string $expected, string $previous, ?array $renewal): void
     {
         $temp = self::DIRECTORY . '/.install-' . bin2hex(random_bytes(16));
         $backup = $temp . '.previous';
         $keepBackup = false;
         self::remount('rw');
         try {
-            $file = fopen($temp, 'xb');
-            if (!$file) {
-                throw new RuntimeException('Cannot stage the WebAdmin certificate');
-            }
-            try {
-                if (!chmod($temp, 0600) || fwrite($file, $pem) !== strlen($pem) || !fsync($file)) {
-                    throw new RuntimeException('Cannot write the WebAdmin certificate');
-                }
-            } finally {
-                fclose($file);
+            self::stage($temp, $pem);
+            if ($renewal !== null) {
+                self::stage($temp . '.renewal', json_encode($renewal, JSON_THROW_ON_ERROR));
             }
             // Preserve the original inode so rollback needs no new file space.
             if (!link(self::PEM, $backup) || !rename($temp, self::PEM)) {
@@ -120,6 +145,12 @@ final class WebAdminCertificate
                     self::reloadAndVerify($expected);
                 } finally {
                     self::remount('rw');
+                }
+                // Change renewal ownership only after the served PEM is verified.
+                // A manual replacement opts out. Failure restores the old identity.
+                if ($renewal !== null ? !rename($temp . '.renewal', self::RENEWAL)
+                    : (is_file(self::RENEWAL) && !unlink(self::RENEWAL))) {
+                    throw new RuntimeException('Cannot update automatic renewal settings');
                 }
             } catch (Throwable $e) {
                 if (!rename($backup, self::PEM)) {
@@ -137,6 +168,9 @@ final class WebAdminCertificate
         } finally {
             if (is_file($temp)) {
                 unlink($temp);
+            }
+            if (is_file($temp . '.renewal')) {
+                unlink($temp . '.renewal');
             }
             $clean = $keepBackup || !is_file($backup) || unlink($backup);
             self::remount('ro');

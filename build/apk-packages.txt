@@ -93,11 +93,13 @@ iptraf-ng
 perl-rrd
 
 # System utilities
+# The syslog service uses rsyslog for TCP and BusyBox otherwise.
+rsyslog
 logrotate
 ca-certificates
 tzdata
 openssl
-uacme
+libcurl
 
 # Filesystem tools
 squashfs-tools

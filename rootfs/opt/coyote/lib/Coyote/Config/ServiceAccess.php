@@ -13,7 +13,8 @@ final class ServiceAccess
         foreach ($config->get('network.interfaces', []) as $iface) {
             $name = $iface['name'] ?? null;
             if (!ConfigValidator::validInterfaceName($name) || !($iface['enabled'] ?? true)
-                || !empty($iface['bridge']) || in_array($iface['type'] ?? '', ['disabled', 'bridge'], true)) {
+                || !empty($iface['bridge']) || ($iface['type'] ?? '') === 'disabled'
+                || (($iface['type'] ?? '') === 'bridge' && empty($iface['addresses']))) {
                 continue;
             }
             $names[] = $name;

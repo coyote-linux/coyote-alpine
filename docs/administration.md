@@ -56,7 +56,7 @@ before attempting further edits, password changes or saves.
 management allowlists, SSH port, VPN, and changes that affect DHCP or DNS
 firewall access. Switching between automatic and static appliance DNS with
 an active DHCP interface also changes the network configuration. Hostname,
-timezone, NTP, UDP logging, DHCP reservation and HAProxy edits alone normally
+timezone, NTP, remote logging, DHCP reservation and HAProxy edits alone normally
 save on successful Apply. If any part needs confirmation, the entire change
 does. Check the Apply page before proceeding.
 
@@ -118,6 +118,76 @@ the resolver addresses advertised to clients. With both DHCP DNS fields
 blank, clients receive the router as their resolver only when forwarding
 is available on their DHCP interface. Otherwise they receive no resolver.
 Adding a trusted DNS interface does not extend the DHCP pool to that network.
+
+## Bridge Ethernet ports
+
+**Only bridge ports on the same trusted network.** A bridge switches frames
+directly between its members. Routed firewall rules and NAT do not separate
+those ports. Keep the management connection on a separate interface while
+making changes.
+
+1. Open **Network → Add Bridge** in WebAdmin or **Network Configuration →
+   Ethernet Bridges** in `coyote-config`. Use a name such as `br0`.
+2. Select unused Ethernet ports. Each member must belong to one bridge only.
+   Remove previous interface settings, VLANs, routes and service bindings
+   before adding a port. Apply and confirm those changes first.
+3. Enter static addresses with prefixes on the bridge, such as
+   `192.0.2.1/24` and `2001:db8:1::1/64`. Leave the field blank for an
+   unnumbered bridge. Bind services to the numbered bridge itself.
+4. Apply and test traffic from a client before confirming the 60-second
+   trial. Allow about eight seconds for Spanning Tree to start forwarding.
+   Check `ip -d link show br0` and `ip link show master br0` at the console.
+
+To release a port, edit or remove the bridge, apply and confirm. Move
+dependent routes and services before deleting the bridge.
+
+## Forward system logs
+
+Under **System → Remote Syslog**, enable forwarding, enter the collector's
+hostname or IP address and port, and select UDP or TCP. Save and apply, then
+check the collector for a test message sent with `logger coyote-test`.
+Local logging to `/var/log/messages` continues when forwarding is enabled.
+
+Both transports send **unencrypted logs**. Use a trusted network or VPN.
+UDP is the default. TCP uses newline-delimited records and retries during
+an outage. Its 1,024-message queue is held in memory. A long outage or a
+restart can discard queued records.
+
+## Automate WebAdmin certificate renewal
+
+WebAdmin supports one public DNS name with Let's Encrypt HTTP-01. This
+feature is off until you request and install a production certificate.
+Use manual upload for private names, wildcards, or when port 80 is in use.
+
+1. Verify the clock, DNS resolution and outbound HTTPS. Point the public A
+   and any AAAA records at this router. Every advertised address must reach
+   it on TCP 80. Forward the port on any upstream router as needed.
+2. Check that TCP 80 is free. Use **Firewall → Router Service Access** to
+   allow validation traffic to the router's address on the incoming interface.
+   The CA can use multiple source networks. Review the scope carefully.
+   Coyote never opens this port automatically. Keep management HTTPS restricted.
+3. Open **Certificates**, enter the public hostname, review the subscriber
+   agreement and choose **Test staging**. This contacts the staging CA and
+   tests the temporary challenge listener. The active certificate stays in
+   place. A successful test is valid for one hour or until reboot.
+4. Review the name and agreement again, then choose **Issue, install and
+   auto-renew**. Public certificates disclose the hostname in certificate
+   transparency logs. The new certificate takes effect immediately. Check
+   the served fingerprint and open a new HTTPS connection using that name.
+
+Keep the DNS records and TCP 80 permission in place for renewal. The
+temporary HTTP listener serves challenge tokens only. It never serves
+WebAdmin. Each day at 02:00 the router checks whether the certificate has
+entered the final third of its lifetime, up to 30 days before expiry.
+It checks the name, key and trust chain before installing a replacement
+and verifies the live HTTPS fingerprint. If activation fails, Coyote tries
+to restore the previous certificate. Check the system log for
+`coyote-acme` errors.
+
+**Stop automatic renewal** keeps the current certificate. Assigning a
+manual certificate or performing a factory reset also stops renewal.
+Remove the TCP 80 permission if you no longer need it. The account key
+and WebAdmin identity are separate from the system configuration backup.
 
 ## Recover management access
 

@@ -390,6 +390,10 @@ add_service_account() {
 apply_coyote_overlay() {
     echo "Applying Coyote overlay..."
 
+    # One OpenRC service owns /dev/log and rotates /var/log/messages in both
+    # modes. Do not let the rsyslog APK register a second logger or rotation.
+    rm -f "$ROOTFS_DIR/etc/init.d/rsyslog" "$ROOTFS_DIR/etc/logrotate.d/rsyslog"
+
     # Copy Coyote-specific files from the source rootfs
     if [ -d "$COYOTE_ROOTFS" ]; then
         # Handle symlinks that would replace directories
@@ -478,6 +482,7 @@ EOF
     echo "Creating system users and groups..."
 
     add_service_account lighttpd 100 102 /var/www
+    add_service_account acme 107 107 /var/empty
     add_service_account dnsmasq 101 101 /var/lib/misc
     if [ -x "$ROOTFS_DIR/usr/sbin/haproxy" ]; then
         add_service_account haproxy 103 103 /var/empty
@@ -783,6 +788,7 @@ main() {
     init_rootfs
     install_packages
     "$SCRIPT_DIR/lighttpd/build-module.sh" "$ROOTFS_DIR" "$CACHE_DIR"
+    "$SCRIPT_DIR/uacme/build-client.sh" "$ROOTFS_DIR" "$CACHE_DIR"
     install_custom_kernel_modules
     create_busybox_symlinks
     apply_coyote_overlay

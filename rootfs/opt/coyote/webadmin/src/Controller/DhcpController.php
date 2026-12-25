@@ -2,6 +2,7 @@
 
 namespace Coyote\WebAdmin\Controller;
 
+use Coyote\Config\BridgeConfig;
 use Coyote\Config\DhcpValidator;
 use Coyote\Config\RunningConfig;
 use Coyote\WebAdmin\Service\ConfigService;
@@ -21,7 +22,8 @@ class DhcpController extends BaseController
         $available = [];
         foreach ($config->get('network.interfaces', []) as $iface) {
             if (!empty($iface['name']) && ($iface['enabled'] ?? true) && empty($iface['bridge'])
-                && !in_array($iface['type'] ?? '', ['disabled', 'bridge'], true)) {
+                && ($iface['type'] ?? '') !== 'disabled'
+                && (($iface['type'] ?? '') !== 'bridge' || BridgeConfig::hasIpv4($iface))) {
                 $available[] = $iface['name'];
             }
         }

@@ -1,28 +1,7 @@
 #!/bin/sh
-# Disabled alongside WebAdmin. Never open the volume or invoke an ACME client
-# while the appliance lacks a qualified challenge and renewal path.
-/usr/bin/php -r 'require "/opt/coyote/lib/autoload.php"; exit(Coyote\Certificate\AcmeService::AVAILABLE ? 0 : 1);' || exit 0
-
-# The root cron job manages the mount. Run the ACME client and challenge
-# hook with the same permissions as interactive certificate issuance.
-ACME_DIR="/mnt/config/acme"
-LOG="/var/log/acme-renew.log"
-
-[ -f "$ACME_DIR/private/key.pem" ] && [ -x /usr/bin/uacme ] || exit 0
-exec >> "$LOG" 2>&1
-mount -o remount,rw,nodev,nosuid,noexec none /mnt/config || exit 1
-trap 'mount -o remount,ro,nodev,nosuid,noexec none /mnt/config || exit 1' EXIT
-
-for certdir in "$ACME_DIR"/certs/*/; do
-    domain=$(basename "$certdir")
-    case "$domain" in
-        ''|[.-]*|*[!a-zA-Z0-9.-]*) continue ;;
-    esac
-    printf '%s: Checking renewal for %s\n' "$(date)" "$domain"
-    export domain
-    # shellcheck disable=SC2016 # Expand the exported domain in the unprivileged shell.
-    if /bin/su -s /bin/sh -c 'exec /usr/bin/uacme -c /mnt/config/acme -h /opt/coyote/bin/acme-challenge-hook -d 30 issue "$domain"' lighttpd; then
-        printf '%s: Renewed certificate for %s\n' "$(date)" "$domain"
-        /sbin/rc-service coyote-webadmin reload
-    fi
-done
+# Skip appliances that have not opted in, including legacy ACME directories.
+[ -f /mnt/config/ssl/acme.json ] || exit 0
+if ! /usr/bin/php -r 'require "/opt/coyote/lib/autoload.php"; Coyote\Certificate\AcmeService::run("renew");' >/dev/null 2>&1; then
+    logger -t coyote-acme -p daemon.err 'WebAdmin certificate renewal failed. Check DNS, TCP 80 and certificate status.'
+    exit 1
+fi

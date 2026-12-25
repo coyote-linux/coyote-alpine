@@ -58,6 +58,8 @@ grep -q 'mount -t ext4 -o ro,nosuid,nodev,noexec /dev/nvme0n1p2' "$LOG"
 grep -q 'mount -o remount,ro' "$LOG"
 grep -q '^umount ' "$LOG"
 
+mkdir "$tmp/config/ssl"
+touch "$tmp/config/ssl/acme.json" "$tmp/config/ssl/server.pem"
 printf '3\ny\n5\n' | FAIL=rw "$menu" > "$tmp/failed" 2>&1
 cmp "$tmp/original" "$tmp/config/system.json"
 grep -q 'Cannot verify reset' "$tmp/failed"
@@ -67,5 +69,7 @@ cmp "$tmp/recovery/defaults.json" "$tmp/config/system.json"
 test "$(stat -c %a "$tmp/config/system.json")" = 640
 test ! -e "$candidate"
 grep -q '^reboot -f' "$LOG"
+test ! -e "$tmp/config/ssl/acme.json"
+test -f "$tmp/config/ssl/server.pem"
 grep -q 'Factory configuration verified' "$tmp/reset"
 echo 'PASS: recovery disk selection, private staging, verified reset and reboot guards'

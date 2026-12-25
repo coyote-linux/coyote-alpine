@@ -43,7 +43,7 @@ class NatController extends BaseController
 
         // Get network interfaces for display
         $network = new Network();
-        $interfaces = array_keys($network->getInterfaces());
+        $interfaces = $network->routedInterfaces($this->configService->getWorkingConfig()->get('network.interfaces', []));
 
         // Get apply status
         $applyStatus = $this->applyService->getStatus();
@@ -64,7 +64,7 @@ class NatController extends BaseController
     public function newForward(array $params = []): void
     {
         $network = new Network();
-        $interfaces = array_keys($network->getInterfaces());
+        $interfaces = $network->routedInterfaces($this->configService->getWorkingConfig()->get('network.interfaces', []));
 
         $data = [
             'forward' => [
@@ -108,7 +108,7 @@ class NatController extends BaseController
         }
 
         $network = new Network();
-        $interfaces = array_keys($network->getInterfaces());
+        $interfaces = $network->routedInterfaces($this->configService->getWorkingConfig()->get('network.interfaces', []));
 
         $data = [
             'forward' => $forwards[$index],
@@ -231,7 +231,7 @@ class NatController extends BaseController
     public function newMasquerade(array $params = []): void
     {
         $network = new Network();
-        $interfaces = array_keys($network->getInterfaces());
+        $interfaces = $network->routedInterfaces($this->configService->getWorkingConfig()->get('network.interfaces', []));
 
         $data = [
             'masquerade' => [
@@ -272,7 +272,7 @@ class NatController extends BaseController
         }
 
         $network = new Network();
-        $interfaces = array_keys($network->getInterfaces());
+        $interfaces = $network->routedInterfaces($this->configService->getWorkingConfig()->get('network.interfaces', []));
 
         $data = [
             'masquerade' => $masqueradeRules[$index],

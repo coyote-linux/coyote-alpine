@@ -55,7 +55,23 @@ async function checkPatterns(page) {
 }
 
 async function checkServiceEditors(page) {
+    // Never contact an external CA. The isolated ACME suite handles issuance.
+    await page.goto('/certificates');
+    await page.fill('#acme_domain', 'router.test');
+    assert.equal(await page.locator('#acme input[name="agree"]').evaluate(i => i.validity.valueMissing), true);
+    assert.equal(await page.locator('#acme button[value="issue"]').count(), 0);
+    await page.goto('/network/bridge');
+    assert.equal(await page.title(), 'Add Bridge');
+    assert.equal(await page.locator('input[name="members[]"][value="eth0"]').count(), 0);
+
     // Keep browser edits in the draft. The three-VM suite tests the live rules.
+    await page.goto('/system');
+    await page.selectOption('#syslog_remote_protocol', 'tcp');
+    await page.fill('#syslog_remote_host', '192.0.2.53');
+    await page.check('input[name="syslog_remote_enabled"]');
+    await page.locator('form[action="/system/syslog"] button').click();
+    await page.locator('.alert-success').waitFor();
+    assert.equal(await page.inputValue('#syslog_remote_protocol'), 'tcp');
     await page.goto('/dns');
     await page.selectOption('#enabled', '1');
     await page.fill('#forwarders', '192.0.2.53, 2001:db8::53');

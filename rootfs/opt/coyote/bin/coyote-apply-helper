@@ -128,6 +128,9 @@ function dispatch(string $operation, array $args, string $data): int
                 return runCommand(['/usr/sbin/resolvconf', '-u']);
             }
             break;
+        case 'webadmin-acme':
+            echo json_encode(\Coyote\Certificate\AcmeService::run(...$args), JSON_THROW_ON_ERROR);
+            break;
         case 'write-webadmin-pem':
             \Coyote\Certificate\WebAdminCertificate::install($data);
             break;
@@ -173,6 +176,8 @@ function dispatch(string $operation, array $args, string $data): int
                 return runCommand(['/sbin/rc-service', '--nodeps', $service, $args[1]]);
             }
             return runCommand(['/sbin/rc-service', $service, $args[1]]);
+        case 'bridge':
+            return runCommand(['/sbin/ip', ...\Coyote\System\BridgeLinks::command($args)]);
         case 'sysctl':
         case 'modprobe':
         case 'dhcpcd':

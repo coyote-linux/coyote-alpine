@@ -135,6 +135,8 @@ class App
         $this->router->get('/network', [Controller\NetworkController::class, 'index']);
         $this->router->get('/network/interfaces', [Controller\NetworkController::class, 'interfaces']);
         $this->router->post('/network/interfaces', [Controller\NetworkController::class, 'saveInterfaces']);
+        $this->router->get('/network/bridge', [Controller\NetworkController::class, 'editBridge']);
+        $this->router->post('/network/bridge', [Controller\NetworkController::class, 'saveBridge']);
         $this->router->get('/network/interface/{name}', [Controller\NetworkController::class, 'editInterface']);
         $this->router->post('/network/interface/{name}', [Controller\NetworkController::class, 'saveInterface']);
         $this->router->post('/network/interface/{name}/delete', [Controller\NetworkController::class, 'deleteInterface']);
@@ -271,6 +273,7 @@ class App
         $this->router->get('/certificates', [Controller\CertificateController::class, 'index']);
         $this->router->get('/certificates/upload', [Controller\CertificateController::class, 'upload']);
         $this->router->post('/certificates/upload', [Controller\CertificateController::class, 'saveUpload']);
+        $this->router->post('/certificates/acme', [Controller\CertificateController::class, 'acme']);
         $this->router->post('/certificates/ssl', [Controller\CertificateController::class, 'saveSslCertificate']);
         $this->router->get('/certificates/{id}', [Controller\CertificateController::class, 'view']);
         $this->router->post('/certificates/{id}/delete', [Controller\CertificateController::class, 'delete']);

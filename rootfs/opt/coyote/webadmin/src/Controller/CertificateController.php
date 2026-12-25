@@ -2,6 +2,7 @@
 
 namespace Coyote\WebAdmin\Controller;
 
+use Coyote\Certificate\AcmeService;
 use Coyote\Certificate\CertificateInfo;
 use Coyote\Certificate\CertificateStore;
 use Coyote\Certificate\CertificateValidator;
@@ -34,6 +35,7 @@ class CertificateController extends BaseController
             return;
         }
 
+        $status = (new PrivilegedExecutor())->execute('webadmin-acme', ['status']);
         $served = WebAdminCertificate::servedCertificate();
         $current = $served ? CertificateInfo::parse($served) : null;
         $currentId = '';
@@ -81,6 +83,7 @@ class CertificateController extends BaseController
         usort($serverCerts, static fn(array $a, array $b): int => strcasecmp($a['name'] ?? '', $b['name'] ?? ''));
 
         $this->render('pages/certificates', [
+            'acme' => $status['success'] ? json_decode($status['output'], true) : null,
             'serverCerts' => $serverCerts,
             'currentSslCertId' => $currentId,
             'currentSslCertInfo' => $current,
@@ -237,6 +240,29 @@ class CertificateController extends BaseController
         }
 
         $this->redirect('/certificates');
+    }
+
+    public function acme(array $params = []): void
+    {
+        $action = $this->post('action');
+        $value = $this->post('domain');
+        $domain = is_string($value) ? strtolower(trim($value)) : '';
+        $messages = [
+            'stage' => 'Staging succeeded. Your current certificate is unchanged. You can now request a production certificate.',
+            'issue' => 'WebAdmin is serving the new certificate. Automatic renewal is enabled.',
+            'disable' => 'Automatic renewal disabled. WebAdmin will keep serving the current certificate.',
+        ];
+        if (!is_string($action) || !isset($messages[$action])) {
+            $this->flash('error', 'Invalid certificate operation');
+        } elseif ($action !== 'disable' && (!AcmeService::validDomain($domain) || $this->post('agree') !== '1')) {
+            $this->flash('error', 'Enter a fully qualified hostname and accept the subscriber agreement.');
+        } else {
+            $args = $action === 'disable' ? [$action] : [$action, $domain];
+            $result = (new PrivilegedExecutor())->execute('webadmin-acme', $args);
+            $this->flash($result['success'] ? 'success' : 'error',
+                $result['success'] ? $messages[$action] : ($result['output'] ?: 'Certificate request failed'));
+        }
+        $this->redirect('/certificates#acme');
     }
 
     /**

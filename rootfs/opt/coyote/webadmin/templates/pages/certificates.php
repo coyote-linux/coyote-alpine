@@ -34,6 +34,39 @@ $totalCount = (int)($totalCount ?? count($certificates));
         <p><strong><?= $privateCount ?></strong></p>
     </div>
 
+    <div class="card full-width" id="acme">
+        <h3>Automatic WebAdmin certificates · Let's Encrypt</h3>
+        <?php if (!isset($acme)): ?>
+        <p>Cannot read automatic renewal status.</p>
+        <?php else: ?>
+        <?php if ($acme['active'] !== ''): ?>
+        <form method="post" action="/certificates/acme">
+            <p>Automatic renewal is enabled for <strong><?= htmlspecialchars($acme['active']) ?></strong>.</p>
+            <button class="btn" name="action" value="disable">Stop automatic renewal</button>
+        </form>
+        <?php else: ?>
+        <p>Automatic renewal is off.</p>
+        <?php endif; ?>
+        <p>Point the public DNS name at this router. Allow inbound TCP 80 for HTTP-01 validation
+            in <a href="/firewall/services">Router Service Access</a>. Keep that port free for renewals.
+            WebAdmin stays on HTTPS. The temporary listener serves only challenge tokens.</p>
+        <form method="post" action="/certificates/acme">
+            <div class="form-group">
+                <label for="acme_domain">Public hostname</label>
+                <input type="text" id="acme_domain" name="domain" required maxlength="253"
+                       placeholder="router.example.com" value="<?= htmlspecialchars($acme['staged'] ?: $acme['active']) ?>">
+            </div>
+            <label><input type="checkbox" name="agree" value="1" required>
+                I accept the <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener noreferrer">Let's Encrypt subscriber agreement</a>.</label>
+            <p>Test staging first. A successful test is valid for one hour and leaves your current certificate in place.</p>
+            <button class="btn" name="action" value="stage">Test staging</button>
+            <?php if ($acme['staged'] !== ''): ?>
+            <button class="btn btn-primary" name="action" value="issue">Issue, install and auto-renew for <?= htmlspecialchars($acme['staged']) ?></button>
+            <?php endif; ?>
+        </form>
+        <?php endif; ?>
+    </div>
+
     <div class="card full-width" id="ssl-certificate">
         <h3>Web Admin SSL Certificate</h3>
 
@@ -68,8 +101,7 @@ $totalCount = (int)($totalCount ?? count($certificates));
         <?php endif; ?>
 
         <h4 style="margin-top: 1.5rem;">Replace or renew the WebAdmin certificate</h4>
-        <p>ACME issuance and automatic renewal are disabled. This HTTPS-only service cannot answer HTTP-01 challenges on port 80.
-            Renew with your certificate provider, then upload the new server certificate and matching key here.</p>
+        <p>Applying an uploaded certificate turns off automatic renewal.</p>
         <p>Applying a certificate immediately changes the HTTPS listener and persists across reboots.
             Check that the certificate covers the address you use for WebAdmin.</p>
         <?php if (empty($serverCerts)): ?>

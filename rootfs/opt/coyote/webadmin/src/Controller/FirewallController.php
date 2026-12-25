@@ -1186,7 +1186,7 @@ class FirewallController extends BaseController
         $interfaces = ['any' => 'Any Interface'];
 
         $network = new \Coyote\System\Network();
-        foreach (array_keys($network->getInterfaces()) as $iface) {
+        foreach ($network->routedInterfaces($this->configService->getWorkingConfig()->get('network.interfaces', [])) as $iface) {
             if ($iface === 'lo') {
                 continue;
             }

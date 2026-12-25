@@ -2,6 +2,7 @@
 
 namespace Coyote\WebAdmin\Controller;
 
+use Coyote\Config\BridgeConfig;
 use Coyote\System\Network;
 use Coyote\System\Subsystem\NetworkSubsystem;
 use Coyote\WebAdmin\Service\ConfigService;
@@ -48,6 +49,12 @@ class NetworkController extends BaseController
             }
         }
 
+        // A newly staged bridge has no kernel device until Apply.
+        $bridges = BridgeConfig::bridges($configuredInterfaces);
+        foreach ($bridges as $name => $bridge) {
+            $systemInterfaces[$name] ??= ['state' => 'absent'];
+        }
+
         // Merge system state with configuration
         $interfaces = [];
         foreach ($systemInterfaces as $name => $sysIface) {
@@ -70,6 +77,7 @@ class NetworkController extends BaseController
 
         $data = [
             'interfaces' => $interfaces,
+            'ports' => BridgeConfig::ports($bridges),
             'routes' => $network->getRoutes(),
             'applyStatus' => $applyStatus,
         ];
@@ -85,6 +93,49 @@ class NetworkController extends BaseController
         $this->index($params);
     }
 
+    public function editBridge(array $params = []): void
+    {
+        $interfaces = $this->configService->getWorkingConfig()->get('network.interfaces', []);
+        $configured = array_column($interfaces, null, 'name');
+        $bridges = BridgeConfig::bridges($interfaces);
+        $ports = BridgeConfig::ports($bridges);
+        $bridge = $bridges[$params['name'] ?? ''] ?? [];
+        $available = $bridge['members'] ?? [];
+        foreach ((new Network())->getInterfaces() as $name => $link) {
+            if (BridgeConfig::validPort($name) && !isset($configured[$name]) && !isset($ports[$name])
+                && !is_dir("/sys/class/net/{$name}/bridge")) {
+                $available[] = $name;
+            }
+        }
+        $this->render('pages/network/bridge', ['bridge' => $bridge, 'available' => $available]);
+    }
+
+    public function saveBridge(array $params = []): void
+    {
+        $input = $this->getPostData();
+        $config = $this->configService->getWorkingConfig();
+        try {
+            if (!is_string($input['name'] ?? null) || !is_array($input['members'] ?? null)
+                || !is_string($input['addresses'] ?? null)) {
+                throw new \InvalidArgumentException('Provide a bridge name and select at least one port.');
+            }
+            $name = trim($input['name']);
+            $bridges = BridgeConfig::bridges($config->get('network.interfaces', []));
+            if (array_key_exists('original', $input) && $input['original'] !== ($bridges[$name]['name'] ?? '')) {
+                throw new \InvalidArgumentException('Bridge name already in use or changed. Reload the form.');
+            }
+            BridgeConfig::save($config, $name, $input['members'], $input['addresses']);
+            (new NetworkSubsystem())->preflight($config->toArray(), $this->configService->getRunningConfig()->toArray());
+            if (!$this->configService->saveWorkingConfig($config)) {
+                throw new \RuntimeException($this->configService->getLastError() ?: 'Could not save the bridge.');
+            }
+            $this->flash('success', "Bridge {$name} saved to the draft. Use Apply Configuration to activate it.");
+        } catch (\InvalidArgumentException | \RuntimeException $error) {
+            $this->flash('error', $error->getMessage());
+        }
+        $this->redirect('/network');
+    }
+
     /**
      * Edit a single interface.
      */
@@ -92,28 +143,20 @@ class NetworkController extends BaseController
     {
         $ifaceName = $params['name'] ?? '';
 
-        // Validate interface exists in system
-        $network = new Network();
-        $systemInterfaces = $network->getInterfaces();
-
-        if (!isset($systemInterfaces[$ifaceName]) || $ifaceName === 'lo') {
-            $this->flash('error', 'Interface not found: ' . $ifaceName);
+        $configuredInterfaces = $this->configService->getWorkingConfig()->get('network.interfaces', []);
+        $bridges = BridgeConfig::bridges($configuredInterfaces);
+        $parent = BridgeConfig::ports($bridges)[$ifaceName] ?? $ifaceName;
+        if (isset($bridges[$parent])) {
+            $this->editBridge(['name' => $parent]);
+            return;
+        }
+        $systemInterfaces = (new Network())->getInterfaces();
+        if (!isset($systemInterfaces[$ifaceName]) || $ifaceName === 'lo' || is_dir("/sys/class/net/{$ifaceName}/bridge")) {
+            $this->flash('error', 'No editable interface named ' . $ifaceName);
             $this->redirect('/network');
             return;
         }
-
-        // Get current configuration
-        $config = $this->configService->getWorkingConfig();
-        $configuredInterfaces = $config->get('network.interfaces', []);
-
-        // Find this interface's configuration
-        $ifaceConfig = null;
-        foreach ($configuredInterfaces as $iface) {
-            if (($iface['name'] ?? '') === $ifaceName) {
-                $ifaceConfig = $iface;
-                break;
-            }
-        }
+        $ifaceConfig = array_column($configuredInterfaces, null, 'name')[$ifaceName] ?? null;
 
         // Check if any interface already has dynamic addressing (DHCP or PPPoE)
         $hasDynamicInterface = false;
@@ -157,6 +200,7 @@ class NetworkController extends BaseController
                 'isVlan' => $isVlanInterface,
             ],
             'config' => $ifaceConfig,
+            'configured' => in_array($ifaceName, array_column($configuredInterfaces, 'name'), true),
             'hasDynamicInterface' => $hasDynamicInterface,
             'dynamicInterfaceName' => $dynamicInterfaceName,
         ];
@@ -171,12 +215,13 @@ class NetworkController extends BaseController
     {
         $ifaceName = $params['name'] ?? '';
 
-        // Validate interface exists
-        $network = new Network();
-        $systemInterfaces = $network->getInterfaces();
-
-        if (!isset($systemInterfaces[$ifaceName]) || $ifaceName === 'lo') {
-            $this->flash('error', 'Interface not found: ' . $ifaceName);
+        $config = $this->configService->getWorkingConfig();
+        $interfaces = $config->get('network.interfaces', []);
+        $bridges = BridgeConfig::bridges($interfaces);
+        $systemInterfaces = (new Network())->getInterfaces();
+        if (!isset($systemInterfaces[$ifaceName]) || $ifaceName === 'lo' || isset($bridges[$ifaceName])
+            || isset(BridgeConfig::ports($bridges)[$ifaceName]) || is_dir("/sys/class/net/{$ifaceName}/bridge")) {
+            $this->flash('error', 'Choose a standalone interface or edit the bridge.');
             $this->redirect('/network');
             return;
         }
@@ -204,9 +249,7 @@ class NetworkController extends BaseController
         // Validation
         $errors = [];
 
-        if ($type === 'bridge') {
-            $errors[] = 'Bridge membership is unavailable in this release. Choose another interface type';
-        } elseif (!in_array($type, ['static', 'dhcp', 'pppoe', 'disabled'], true)) {
+        if (!in_array($type, ['static', 'dhcp', 'pppoe', 'disabled'], true)) {
             $errors[] = 'Invalid configuration type';
         }
 
@@ -239,9 +282,6 @@ class NetworkController extends BaseController
 
         // DHCP/PPPoE - check that no other interface uses dynamic addressing
         if ($type === 'dhcp' || $type === 'pppoe') {
-            $config = $this->configService->getWorkingConfig();
-            $interfaces = $config->get('network.interfaces', []);
-
             foreach ($interfaces as $iface) {
                 if (($iface['name'] ?? '') === $ifaceName) {
                     continue; // Skip self
@@ -318,10 +358,6 @@ class NetworkController extends BaseController
             $newIfaceConfig['pppoe_password'] = $pppoePassword;
         }
 
-        // Update working config
-        $config = $this->configService->getWorkingConfig();
-        $interfaces = $config->get('network.interfaces', []);
-
         // Find and update or add the interface
         $found = false;
         foreach ($interfaces as $i => $iface) {
@@ -355,19 +391,21 @@ class NetworkController extends BaseController
     {
         $ifaceName = $params['name'] ?? '';
 
-        // Validate interface exists
-        $network = new Network();
-        $systemInterfaces = $network->getInterfaces();
-
-        if (!isset($systemInterfaces[$ifaceName]) || $ifaceName === 'lo') {
-            $this->flash('error', 'Interface not found: ' . $ifaceName);
+        $config = $this->configService->getWorkingConfig();
+        $interfaces = $config->get('network.interfaces', []);
+        if ($ifaceName === 'lo' || !in_array($ifaceName, array_column($interfaces, 'name'), true)) {
+            $this->flash('error', 'Interface configuration not found.');
             $this->redirect('/network');
             return;
         }
-
-        // Update working config - remove the interface
-        $config = $this->configService->getWorkingConfig();
-        $interfaces = $config->get('network.interfaces', []);
+        if (isset(BridgeConfig::bridges($interfaces)[$ifaceName])) {
+            $errors = BridgeConfig::bindingErrors($config->toArray(), [$ifaceName => true]);
+            if ($errors) {
+                $this->flash('error', implode(' ', $errors));
+                $this->redirect('/network');
+                return;
+            }
+        }
 
         $interfaces = array_filter($interfaces, function ($iface) use ($ifaceName) {
             return ($iface['name'] ?? '') !== $ifaceName;

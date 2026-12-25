@@ -132,10 +132,14 @@ $forcePasswordChange = $forcePasswordChange ?? false;
                     <input type="number" id="syslog_remote_port" min="1" max="65535" required name="syslog_remote_port" value="<?= htmlspecialchars($syslogRemotePort ?? '514') ?>" placeholder="514">
                 </div>
                 <div class="form-group">
-                    <label>Protocol</label>
-                    <span>UDP</span>
+                    <label for="syslog_remote_protocol">Protocol</label>
+                    <select id="syslog_remote_protocol" name="syslog_remote_protocol">
+                        <option value="udp" <?= ($syslogRemoteProtocol ?? 'udp') === 'udp' ? 'selected' : '' ?>>UDP</option>
+                        <option value="tcp" <?= ($syslogRemoteProtocol ?? 'udp') === 'tcp' ? 'selected' : '' ?>>TCP</option>
+                    </select>
                 </div>
             </div>
+            <small class="form-note">UDP and TCP send logs without encryption. Use a trusted network. Local logging stays on.</small>
             <button type="submit" class="btn btn-primary">Save Changes</button>
             <small class="form-note">Save updates the shared draft. Choose Apply Configuration to activate it before rebooting.</small>
         </form>

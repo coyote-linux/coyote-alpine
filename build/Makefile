@@ -146,7 +146,7 @@ rootfs-ready: kernel
 	archive="../kernel/output/modules-$(KERNEL_VERSION).tar.gz"; \
 	if [ "$(ROOTFS_REFRESH)" = "1" ] || [ "$$(cat "$$stamp" 2>/dev/null)" != "$$kernel_id" ] || \
 	   [ mkrootfs.sh -nt "$$stamp" ] || [ apk-packages.txt -nt "$$stamp" ] || [ "$(CONFIG_FILE)" -nt "$$stamp" ] || \
-	   [ -n "$$(find $(ROOTFS_SRC) ../installer ../initramfs/bin ../initramfs/lib lighttpd -newer "$$stamp" -print -quit 2>/dev/null)" ] || \
+	   [ -n "$$(find $(ROOTFS_SRC) ../installer ../initramfs/bin ../initramfs/lib lighttpd uacme -newer "$$stamp" -print -quit 2>/dev/null)" ] || \
 	   { [ "$(CONFIG_KERNEL_TYPE)" = "custom" ] && { [ ! -d "$$modules" ] || [ "$$archive" -nt "$$stamp" ]; }; }; then \
 		echo "Building rootfs for $$kernel_id..."; \
 		CONFIG_KERNEL_TYPE="$(CONFIG_KERNEL_TYPE)" \

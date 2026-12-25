@@ -55,7 +55,7 @@ class ConfigValidator
             $errors,
             \Coyote\LoadBalancer\HaproxyConfig::validate($config['loadbalancer'] ?? []),
             $this->validateSystem($config['system']),
-            $this->validateNetwork($config['network'] ?? []),
+            $this->validateNetwork($config),
             $this->validateServices($config['services'] ?? []),
             $this->validateFirewall($config['firewall'] ?? [])
         );
@@ -101,6 +101,18 @@ class ConfigValidator
             || filter_var($server, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME));
     }
 
+    public static function validSyslog(mixed $settings): bool
+    {
+        if (!is_array($settings)) {
+            return false;
+        }
+        $settings += ['remote_enabled' => false, 'remote_host' => '', 'remote_port' => 514, 'remote_protocol' => 'udp'];
+        return is_bool($settings['remote_enabled']) && is_string($settings['remote_host'])
+            && (!$settings['remote_enabled'] || self::validServer($settings['remote_host']))
+            && is_int($settings['remote_port']) && $settings['remote_port'] >= 1 && $settings['remote_port'] <= 65535
+            && in_array($settings['remote_protocol'], ['udp', 'tcp'], true);
+    }
+
     private function validIpList(mixed $servers): bool
     {
         if (!is_array($servers) || !array_is_list($servers)) {
@@ -129,8 +141,12 @@ class ConfigValidator
         return is_string($value) && preg_match('/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}$/D', $value) === 1;
     }
 
-    private function validateNetwork(array $network): array
+    public function validateNetwork(array $config): array
     {
+        $network = $config['network'] ?? [];
+        if (!is_array($network)) {
+            return ['Invalid network section'];
+        }
         $errors = [];
         foreach (['interfaces', 'routes'] as $field) {
             if (array_key_exists($field, $network)
@@ -151,7 +167,7 @@ class ConfigValidator
             }
             $seen[$name] = true;
 
-            if (!in_array($iface['type'] ?? null, ['static', 'disabled', 'dhcp', 'pppoe'], true)) {
+            if (!in_array($iface['type'] ?? null, ['static', 'disabled', 'dhcp', 'pppoe', 'bridge'], true)) {
                 $errors[] = "Invalid type for interface {$name}";
             }
             if (array_key_exists('enabled', $iface) && !is_bool($iface['enabled'])) {
@@ -222,7 +238,7 @@ class ConfigValidator
             }
         }
 
-        return $errors;
+        return $errors ?: BridgeConfig::validate($config);
     }
 
     private function validateServices(array $services): array
@@ -243,13 +259,8 @@ class ConfigValidator
         if (!is_int($port) || $port < 1 || $port > 65535 || $port === 443) {
             $errors[] = 'Choose an SSH port from 1 to 65535 other than the HTTPS port (443)';
         }
-        $syslog = $services['syslog'] ?? [];
-        $port = $syslog['remote_port'] ?? 514;
-        $host = $syslog['remote_host'] ?? '';
-        if (!is_bool($syslog['remote_enabled'] ?? false) || !is_int($port) || $port < 1 || $port > 65535
-            || (($syslog['remote_enabled'] ?? false) && (($syslog['remote_protocol'] ?? 'udp') !== 'udp'
-                || !self::validServer($host)))) {
-            $errors[] = 'Remote syslog requires a valid host and UDP port';
+        if (!self::validSyslog($services['syslog'] ?? [])) {
+            $errors[] = 'Remote syslog requires a valid host, a port from 1 to 65535 and UDP or TCP';
         }
         $servers = $services['ntp']['servers'] ?? [];
         if (!is_array($servers) || !array_is_list($servers) || count($servers) > 32

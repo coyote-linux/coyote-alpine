@@ -2,8 +2,11 @@
 
 namespace Coyote\System\Subsystem;
 
+use Coyote\Config\BridgeConfig;
 use Coyote\Config\ConfigLoader;
+use Coyote\Config\ConfigValidator;
 use Coyote\Config\ConfigWriter;
+use Coyote\System\BridgeLinks;
 use Coyote\System\ConfigLock;
 use Coyote\System\PrivilegedExecutor;
 
@@ -17,7 +20,7 @@ use Coyote\System\PrivilegedExecutor;
  * - Interface state (up/down)
  * - MTU configuration
  * - MAC address override
- * - VLAN sub-interfaces
+ * - VLAN sub-interfaces and Ethernet bridges
  * - Static routes
  * - IP forwarding
  *
@@ -109,23 +112,34 @@ class NetworkSubsystem extends AbstractSubsystem
         return is_dir("/sys/class/net/{$name}");
     }
 
+    public function preflight(array $config, array $previous = []): void
+    {
+        $validator = new ConfigValidator();
+        foreach ([$config, $previous] as $snapshot) {
+            $errors = $validator->validateNetwork($snapshot);
+            if ($errors) {
+                throw new \InvalidArgumentException(implode(' ', $errors));
+            }
+        }
+        BridgeLinks::preflight($config, array_column($previous['network']['interfaces'] ?? [], null, 'name'),
+            array_column($config['network']['interfaces'] ?? [], null, 'name'));
+    }
+
     public function apply(array $config, array $previous = []): array
     {
+        // Boot and watchdog recovery also call this renderer directly.
+        try {
+            $this->preflight($config, $previous);
+        } catch (\Throwable $error) {
+            return $this->failure($error->getMessage(), [$error->getMessage()]);
+        }
+
         $errors = [];
         $priv = $this->getPrivilegedExecutor();
         $interfaces = $this->getNestedValue($config, 'network.interfaces', []);
         $routes = $this->getNestedValue($config, 'network.routes', []);
         $hasStaticDns = $this->hasStaticDns($config);
         $dnsModeChanged = $hasStaticDns !== $this->hasStaticDns($previous);
-
-        // There is no bridge target in the beta schema. Reject the entire
-        // candidate before touching addresses or routes, including during boot.
-        foreach ($interfaces as $interface) {
-            if (($interface['type'] ?? '') === 'bridge') {
-                $message = 'Bridge membership is unavailable in this release. Choose another interface type.';
-                return $this->failure($message, [$message]);
-            }
-        }
 
         // A DNS ownership change alone only needs new dhcpcd flags. Do
         // not touch forwarding, re-render routes or flush management links.
@@ -152,7 +166,27 @@ class NetworkSubsystem extends AbstractSubsystem
 
         $before = array_column($previous['network']['interfaces'] ?? [], null, 'name');
         $after = array_column($interfaces, null, 'name');
-        foreach ($before as $name => $old) {
+        $oldBridges = BridgeConfig::bridges($before);
+        $newBridges = BridgeConfig::bridges($after);
+
+        // Release old ports before assigning a new master or restoring a
+        // standalone interface. Only touch memberships still present.
+        $wanted = BridgeConfig::ports($newBridges);
+        foreach ($oldBridges as $name => $bridge) {
+            foreach ($bridge['members'] as $port) {
+                if (($wanted[$port] ?? null) !== $name && is_dir("/sys/class/net/{$name}/brif/{$port}")) {
+                    $this->bridgeOperation($priv, $errors, 'detach', $name, $port);
+                }
+            }
+            if (!isset($newBridges[$name]) && $this->linkExists($name)) {
+                $this->bridgeOperation($priv, $errors, 'delete', $name);
+            }
+        }
+        if ($errors) {
+            return $this->failure('Network cleanup failed', $errors);
+        }
+
+        foreach (array_diff_key($before, $oldBridges) as $name => $old) {
             $next = $after[$name] ?? ['name' => $name, 'type' => 'disabled'];
             $keep = ($next['enabled'] ?? true) && $next['type'] === 'static' ? ($next['vlans'] ?? []) : [];
             foreach (array_diff($old['vlans'] ?? [], $keep) as $id) {
@@ -165,13 +199,46 @@ class NetworkSubsystem extends AbstractSubsystem
                 $this->configureInterface($priv, $next, $hasStaticDns, $errors);
             }
         }
-        foreach ($after as $name => $ifaceConfig) {
+        foreach (array_diff_key($after, $newBridges) as $name => $ifaceConfig) {
             // Do not tear down the management interface for an unrelated edit.
             if (($before[$name] ?? null) !== $ifaceConfig) {
                 $this->configureInterface($priv, $ifaceConfig, $hasStaticDns, $errors);
             } elseif ($dnsModeChanged && ($ifaceConfig['enabled'] ?? true) && $ifaceConfig['type'] === 'dhcp') {
                 $this->restartDhcp($priv, $ifaceConfig, $hasStaticDns, $errors);
             }
+        }
+
+        foreach ($newBridges as $name => $bridge) {
+            if ($errors) {
+                break;
+            }
+            $created = !$this->linkExists($name);
+            if ($created) {
+                $this->bridgeOperation($priv, $errors, 'create', $name);
+            }
+            foreach ($bridge['members'] as $port) {
+                if (!is_dir("/sys/class/net/{$name}/brif/{$port}")) {
+                    $this->bridgeOperation($priv, $errors, 'attach', $name, $port);
+                }
+                // A previous attempt may have stopped between attach and up.
+                if (!is_file("/sys/class/net/{$port}/flags")
+                    || !(intval(file_get_contents("/sys/class/net/{$port}/flags"), 0) & 1)) {
+                    $this->bridgeOperation($priv, $errors, 'enable', $name, $port);
+                }
+            }
+            if (!$errors && ($created || !isset($oldBridges[$name])
+                || ($bridge['addresses'] ?? []) !== ($oldBridges[$name]['addresses'] ?? []))) {
+                // Keep unnumbered bridges off IPv6 even after carrier returns.
+                $mode = empty($bridge['addresses']) ? 'unnumbered' : 'numbered';
+                $this->bridgeOperation($priv, $errors, $mode, $name);
+                if (!$errors) {
+                    $this->configureStatic($priv, $name, $bridge, $errors);
+                }
+            }
+        }
+
+        if ($errors) {
+            return $this->failure('Network link configuration failed', $errors);
         }
 
         // Configure additional routes
@@ -192,6 +259,18 @@ class NetworkSubsystem extends AbstractSubsystem
         }
 
         return $this->success('Network configuration applied');
+    }
+
+    private function bridgeOperation(PrivilegedExecutor $priv, array &$errors, string ...$args): void
+    {
+        if ($errors) {
+            return;
+        }
+        $result = $priv->execute('bridge', $args);
+        if (!$result['success']) {
+            $errors[] = 'Failed to ' . implode(' ', $args) . ': ' . $result['output'];
+        }
+        clearstatcache(true);
     }
 
     /** Required link changes must fail Apply so that the watchdog can restore the old state. */

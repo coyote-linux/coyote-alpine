@@ -76,7 +76,7 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
     <?php endif; ?>
 
     <div class="card full-width">
-        <h3>Network Interfaces</h3>
+        <h3>Network Interfaces <a href="/network/bridge" class="btn btn-small btn-primary">Add Bridge</a></h3>
         <div class="table-scroll" role="region" aria-label="Network interfaces" tabindex="0">
             <table>
                 <thead>
@@ -96,7 +96,9 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
                         <td><strong><?= htmlspecialchars($name) ?></strong></td>
                         <td><code><?= htmlspecialchars($iface['mac'] ?? '-') ?></code></td>
                         <td>
-                            <?php if ($iface['configured'] && isset($iface['config']['type'])): ?>
+                            <?php if (isset($ports[$name])): ?>
+                                Port of <?= htmlspecialchars($ports[$name]) ?>
+                            <?php elseif ($iface['configured'] && isset($iface['config']['type'])): ?>
                                 <?php $type = $iface['config']['type']; ?>
                                 <?php if (!($iface['config']['enabled'] ?? true)): ?>
                                     <span class="config-badge config-disabled">Disabled</span>
@@ -107,7 +109,8 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
                                 <?php elseif ($type === 'pppoe'): ?>
                                     <span class="config-badge config-dhcp">PPPoE</span>
                                 <?php elseif ($type === 'bridge'): ?>
-                                    <span class="config-badge config-disabled">Bridge unsupported</span>
+                                    <span class="config-badge config-static">Bridge</span>
+                                    <?= htmlspecialchars(implode(', ', $iface['config']['members'])) ?>
                                 <?php else: ?>
                                     <span class="config-badge config-disabled">Disabled</span>
                                 <?php endif; ?>
@@ -133,7 +136,7 @@ $applyStatus = $applyStatus ?? ['pending' => false, 'remaining' => 0, 'hasChange
                             <?= formatBytes($iface['stats']['tx_bytes'] ?? 0) ?>
                         </td>
                         <td>
-                            <a href="/network/interface/<?= urlencode($name) ?>" class="btn btn-small btn-primary">Edit</a>
+                            <a href="/network/interface/<?= urlencode($ports[$name] ?? $name) ?>" class="btn btn-small btn-primary"><?= isset($ports[$name]) ? 'Edit Bridge' : 'Edit' ?></a>
                         </td>
                     </tr>
                     <?php endforeach; ?>

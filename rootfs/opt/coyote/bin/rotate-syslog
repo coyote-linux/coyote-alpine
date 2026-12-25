@@ -1,0 +1,3 @@
+#!/bin/sh
+# rsyslog runs the size-limit command with at most one argument.
+exec /bin/mv -f /var/log/messages /var/log/messages.0

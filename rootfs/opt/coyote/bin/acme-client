@@ -1,0 +1,44 @@
+#!/usr/bin/php
+<?php
+// Runs as the dedicated acme user. Only this process reads the client's files.
+// Keys travel over private pipes, never on the command line or in diagnostics.
+require dirname(__DIR__) . '/lib/autoload.php';
+
+use Coyote\Certificate\AcmeService;
+
+umask(0077);
+ini_set('display_errors', '0');
+[$domain, $staging, $account] = json_decode(stream_get_contents(STDIN), true, 4, JSON_THROW_ON_ERROR);
+if (!AcmeService::validDomain($domain) || !is_bool($staging)
+    || posix_geteuid() !== posix_getpwnam('acme')['uid']) {
+    exit(1);
+}
+$dir = '/run/coyote-acme/client';
+$url = $staging ? 'https://acme-staging-v02.api.letsencrypt.org/directory'
+                : 'https://acme-v02.api.letsencrypt.org/directory';
+$command = ['/bin/timeout', '-s', 'KILL', '55', '/usr/bin/uacme', '-a', $url,
+    '-c', $dir, '-t', 'EC', '-h', '/opt/coyote/bin/acme-challenge-hook', '-y'];
+
+function runClient(array $args): void
+{
+    $proc = proc_open($args, [
+        0 => ['file', '/dev/null', 'r'],
+        1 => ['file', '/dev/null', 'w'],
+        2 => ['file', '/dev/null', 'w'],
+    ], $pipes);
+    if (!$proc || proc_close($proc) !== 0) {
+        exit(1);
+    }
+}
+
+if ($account === null) {
+    runClient([...$command, 'new']);
+} elseif (!mkdir("$dir/private", 0700) || file_put_contents("$dir/private/key.pem", $account) !== strlen($account)) {
+    exit(1);
+}
+runClient([...$command, 'issue', $domain]);
+echo json_encode([
+    'account' => file_get_contents("$dir/private/key.pem"),
+    'chain' => file_get_contents("$dir/$domain/cert.pem"),
+    'key' => file_get_contents("$dir/private/$domain/key.pem"),
+], JSON_THROW_ON_ERROR);

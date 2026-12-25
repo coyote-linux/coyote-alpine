@@ -3,6 +3,7 @@
 namespace Coyote\WebAdmin\Controller;
 
 use Coyote\Config\ConfigManager;
+use Coyote\Config\ConfigValidator;
 use Coyote\System\ConfigLock;
 use Coyote\WebAdmin\Csrf;
 use Coyote\System\PrivilegedExecutor;
@@ -107,23 +108,29 @@ class SystemController extends BaseController
 
     public function saveSyslog(array $params = []): void
     {
-        $enabled = (bool)$this->post('syslog_remote_enabled', false);
+        $enabled = $this->post('syslog_remote_enabled', '0');
         $host = $this->post('syslog_remote_host', '');
-        $host = is_string($host) ? trim($host) : '';
-        $port = filter_var($this->post('syslog_remote_port', 514), FILTER_VALIDATE_INT);
-        $protocol = $this->post('syslog_remote_protocol', 'udp');
-        if ($port < 1 || $port > 65535 || $protocol !== 'udp'
-            || ($enabled && !\Coyote\Config\ConfigValidator::validServer($host))) {
-            $this->flash('error', 'Enter a valid remote syslog host and UDP port (1–65535).');
+        $port = $this->post('syslog_remote_port', 514);
+        $settings = [
+            'remote_enabled' => match ($enabled) {
+                '1', 1 => true,
+                '0', 0 => false,
+                default => $enabled,
+            },
+            'remote_host' => is_string($host) ? trim($host) : $host,
+            'remote_port' => is_string($port) ? filter_var($port, FILTER_VALIDATE_INT) : $port,
+            'remote_protocol' => $this->post('syslog_remote_protocol', 'udp'),
+        ];
+        if (!ConfigValidator::validSyslog($settings)) {
+            $this->flash('error', 'Choose UDP or TCP and enter a valid syslog host and port (1–65535).');
             $this->redirect('/system');
             return;
         }
 
         $config = $this->configService->getWorkingConfig();
-        $config->set('services.syslog.remote_enabled', $enabled);
-        $config->set('services.syslog.remote_host', $host);
-        $config->set('services.syslog.remote_port', $port);
-        $config->set('services.syslog.remote_protocol', $protocol);
+        foreach ($settings as $key => $value) {
+            $config->set('services.syslog.' . $key, $value);
+        }
 
         if ($this->configService->saveWorkingConfig($config)) {
             $this->flash('success', 'Syslog settings saved. Click "Apply Configuration" to activate changes.');

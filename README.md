@@ -12,8 +12,8 @@ Start with the [administrator guide](docs/administration.md) for first access, c
 - **Optional VPN components** include strongSwan IPsec, OpenVPN and WireGuard.
 - **Optional load balancing** uses HAProxy frontends, backends and loopback statistics.
 - **DHCPv4** uses dnsmasq and supports static reservations.
-- **Services** include NTP, UDP remote syslog, MRTG monitoring and SSH (Dropbear).
-- **Certificate management** supports manual upload, validation and WebAdmin TLS replacement.
+- **Services** include NTP, UDP and TCP remote syslog, MRTG monitoring and SSH (Dropbear).
+- **Certificate management** supports manual upload and opt-in Let's Encrypt issuance and renewal for WebAdmin.
 
 ## Directory Structure
 
@@ -115,7 +115,7 @@ sudo apt install mtools syslinux syslinux-common parted squashfs-tools xorriso o
 | `xorriso` | ISO image creation |
 | `openssl` | Ed25519 signature verification |
 | `kmod` | Rebuilding module indexes with `depmod` after trimming the firmware |
-| `bubblewrap`, `curl`, `patch`, `xz` | Building the corrected lighttpd OpenSSL module on affected Alpine packages |
+| `bubblewrap`, `curl`, `patch`, `xz` | Building the ACME client and the corrected lighttpd OpenSSL module |
 
 ### WebAdmin TLS module
 
@@ -130,6 +130,16 @@ For offline builds, put the [upstream source archive](https://download.lighttpd.
 in `.cache/lighttpd-1.4.85.tar.xz` and mirror the build dependencies listed
 in [build-module.sh](build/lighttpd/build-module.sh). The builder verifies
 the SHA-512 checksum on both downloaded and cached sources.
+
+### ACME client
+
+The builder compiles [uacme 1.8.1](build/uacme/build-client.sh) with Alpine's
+toolchain. The 3.23 package can fail HTTP-01 authorization when a CA offers
+a tokenless DNS challenge first. For offline builds cache
+[the source archive](https://github.com/ndilieto/uacme/archive/upstream/1.8.1.tar.gz)
+as `.cache/uacme-upstream-1.8.1.tar.gz` and mirror the APK dependencies in
+the build script. The builder verifies the archive against Alpine's SHA-512
+checksum before compiling the client.
 
 ## Building
 
@@ -263,7 +273,7 @@ The web admin is a PHP application served by lighttpd at `https://<device-ip>/`.
 | Section | Capabilities |
 |---------|-------------|
 | **Dashboard** | System and service status, MRTG graphs when samples are available |
-| **Network** | Interface configuration, VLANs, IPv4 and IPv6 static routes including `default` |
+| **Network** | Interface configuration, Ethernet bridges, VLANs, IPv4 and IPv6 static routes including `default` |
 | **Firewall** | Forwarding ACLs, address lists, management allowlists and router service permissions |
 | **NAT** | IPv4 port forwarding for TCP, UDP or both, masquerade rules |
 | **VPN** (optional) | IPsec tunnels, OpenVPN instances and PKI, WireGuard interfaces and peers |
@@ -271,8 +281,8 @@ The web admin is a PHP application served by lighttpd at `https://<device-ip>/`.
 | **DHCP** | IPv4 ranges, client DNS servers and static reservations |
 | **DNS Forwarding** | Trusted interfaces and upstream resolvers for client queries |
 | **Services** | View runtime and startup status, start, stop or restart supported services |
-| **Certificates** | Manual upload and WebAdmin TLS assignment |
-| **System** | Hostname, domain, timezone, appliance DNS, SSH port, UDP syslog, NTP, backups, restore, WebAdmin password, reboot and shutdown |
+| **Certificates** | Manual upload, WebAdmin TLS assignment, ACME staging and renewal |
+| **System** | Hostname, domain, timezone, appliance DNS, SSH port, UDP and TCP syslog, NTP, backups, restore, WebAdmin password, reboot and shutdown |
 | **Firmware** | Upload, verify, stage and apply signed updates. Online checks and downloads still need testing against the public service. |
 | **Tools** | IP subnet calculator and password generator |
 | **Apply Configuration** | Check, discard or apply the shared draft and resolve a pending trial |
@@ -285,11 +295,11 @@ Passwords, certificate operations, backup creation and runtime service controls 
 
 ### Operating notes
 
-- **Network and DNS.** Use **System → DNS Servers** for the appliance's own lookups. Clear the field to use DNS from a DHCP interface. [DNS Forwarding](docs/administration.md#forward-dns-queries-from-trusted-networks) or `coyote-cli dns` controls trusted client interfaces and upstream resolvers. **DHCP** controls the addresses advertised to clients. With both DNS fields blank, clients receive the router as a resolver only when forwarding trusts their interface. The DHCPv4 client now identifies itself by its interface MAC across boots. An upstream server may issue a different lease once after upgrade. Bridge membership is unavailable in this build.
-- **SSH and logging.** The SSH port under **System** moves the Dropbear listener and its firewall rule together. Port 443 is reserved for HTTPS. Manage trusted hosts under **Firewall**. Send UDP syslog only over a trusted network.
+- **Network and DNS.** Use **System → DNS Servers** for the appliance's own lookups. Clear the field to use DNS from a DHCP interface. [DNS Forwarding](docs/administration.md#forward-dns-queries-from-trusted-networks) or `coyote-cli dns` controls trusted client interfaces and upstream resolvers. **DHCP** controls the addresses advertised to clients. With both DNS fields blank, clients receive the router as a resolver only when forwarding trusts their interface. The DHCPv4 client now identifies itself by its interface MAC across boots. An upstream server may issue a different lease once after upgrade. Use [Ethernet bridges](docs/administration.md#bridge-ethernet-ports) to join trusted ports on the same network.
+- **SSH and logging.** The SSH port under **System** moves the Dropbear listener and its firewall rule together. Port 443 is reserved for HTTPS. Manage trusted hosts under **Firewall**. Use [remote syslog](docs/administration.md#forward-system-logs) over a trusted network. Both UDP and TCP are unencrypted.
 - **Services.** Start, stop and restart affect the running service only. Apply changes in the feature settings or use **Enable now and at boot** or **Disable now and at boot** where offered in `coyote-config`. The console can edit static routes and shows status for NAT and available VPN and load balancing components. Use WebAdmin to edit these three features. Check live state with `coyote-cli firewall status`, `coyote-cli vpn status` and `coyote-cli lb status`.
 - **VPN and load balancing.** Enable the components when building the image. Use [Firewall → Router Service Access](docs/administration.md#allow-connections-to-a-router-service) or `coyote-cli firewall services` to permit specific clients to reach a listener on the router. The WebAdmin allowlist now covers only HTTPS by default. Give HTTP listeners on port 80 their own permissions. For certificate-based IPsec, select a certificate with its matching private key and issuing CA. HAProxy's statistics listener is restricted to loopback.
-- **Certificates.** Upload a matching certificate and private key, assign it to WebAdmin and verify the served fingerprint. Replace the pair manually before expiry. ACME issuance and automated renewal remain disabled pending a working challenge service and staging validation.
+- **Certificates.** Upload a matching certificate and private key, assign it to WebAdmin and verify the served fingerprint. For a public DNS name with TCP 80 available, [test and enable automatic renewal](docs/administration.md#automate-webadmin-certificate-renewal) from **Certificates**.
 
 ### WebAdmin API
 

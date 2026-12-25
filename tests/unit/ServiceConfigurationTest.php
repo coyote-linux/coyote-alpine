@@ -60,10 +60,19 @@ final class ServiceConfigurationTest extends TestCase
     {
         $validator = new ConfigValidator();
         $candidate = (new ConfigManager())->getDefaults();
+        self::assertFalse($candidate['services']['syslog']['remote_enabled']);
+        self::assertSame('udp', $candidate['services']['syslog']['remote_protocol']);
+        self::assertSame(514, $candidate['services']['syslog']['remote_port']);
         $candidate['services']['syslog'] = ['remote_enabled' => true, 'remote_host' => '2001:db8::1'];
         self::assertSame([], $validator->validate($candidate));
-        foreach (['remote_port' => 65536, 'remote_host' => 'bad host', 'remote_protocol' => 'tcp'] as $key => $value) {
-            $copy = $candidate;
+        $tcp = $candidate;
+        $tcp['services']['syslog']['remote_protocol'] = 'tcp';
+        self::assertSame([], $validator->validate($tcp));
+        $manager = new SubsystemManager();
+        self::assertSame(['syslog'], array_keys($manager->getChangedSubsystems($tcp, $candidate)));
+        self::assertFalse($manager->requiresCountdown($tcp, $candidate));
+        foreach (['remote_port' => 65536, 'remote_host' => 'bad host', 'remote_protocol' => 'tls'] as $key => $value) {
+            $copy = $tcp;
             $copy['services']['syslog'][$key] = $value;
             self::assertNotEmpty($validator->validate($copy));
         }

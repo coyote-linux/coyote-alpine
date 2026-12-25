@@ -15,8 +15,26 @@ depend() {
     before coyote-config
 }
 
+# Keep switched frames out of the routed inet filter and NAT hooks. The
+# custom kernel builds br_netfilter in, while other kernels may omit it.
+# These are namespace defaults, so only set them before any bridges exist.
+prepare_bridge_filter() {
+    local setting
+    for setting in /sys/class/net/*/bridge; do
+        [ ! -d "$setting" ] || return 0
+    done
+    for setting in /proc/sys/net/bridge/bridge-nf-call-iptables /proc/sys/net/bridge/bridge-nf-call-ip6tables; do
+        if [ -f "$setting" ]; then
+            echo 0 > "$setting" || return 1
+        fi
+    done
+    return 0
+}
+
 start() {
     ebegin "Initializing Coyote Linux"
+
+    prepare_bridge_filter || ewarn "Cannot configure bridge filtering. Ethernet bridges will be unavailable."
 
     # Create runtime directories
     mkdir -p /tmp/coyote

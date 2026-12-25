@@ -18,10 +18,6 @@ mv "$work/sbin/rc-service" "$work/sbin/rc-service-real"
 sed -i 's/^lighttpd:x:[0-9]*:[0-9]*:/lighttpd:x:0:0:/' "$work/etc/passwd"
 sed -i 's/^lighttpd:x:[0-9]*:/lighttpd:x:0:/' "$work/etc/group"
 cp rootfs/etc/periodic/daily/coyote-acme-renew "$work/etc/periodic/daily/"
-if grep -q '/certificates/acme' rootfs/opt/coyote/webadmin/src/App.php rootfs/opt/coyote/webadmin/templates/pages/certificates.php; then
-    echo 'Unsupported ACME routes or links enabled' >&2
-    exit 1
-fi
 cat > "$work/sbin/mount" <<'STUB'
 #!/bin/sh
 echo "$*" >> /tmp/mounts
@@ -114,10 +110,6 @@ $cert = openssl_csr_sign($csr, null, $key, 1);
 openssl_x509_export($cert, $public);
 openssl_pkey_export($key, $private);
 $store = new Coyote\Certificate\CertificateStore();
-$acme = new Coyote\Certificate\AcmeService($store);
-check(!$acme->register('test@fixture.invalid') && !$acme->requestCertificate('fixture.invalid')['success']
-    && !$acme->renewCertificate('fixture.invalid')['success'] && $acme->renewAll()['failed']
-    && !$acme->revokeCertificate('fixture.invalid'), 'ACME operation enabled');
 $helper = new Coyote\System\PrivilegedExecutor();
 openssl_pkey_export(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']), $wrong);
 $mounts = file_get_contents('/tmp/mounts');
@@ -197,7 +189,7 @@ $served = Coyote\Certificate\WebAdminCertificate::servedCertificate();
 if (!$served || openssl_x509_fingerprint($served, 'sha256') !== file_get_contents('/tmp/expected')) {
     throw new RuntimeException('renewed certificate did not survive the service restart');
 }
-echo "PASS WebAdmin TLS replacement, rollback, manual renewal, restart, private key handling and disabled ACME\n";
+echo "PASS WebAdmin TLS replacement, rollback, manual renewal, restart, private key handling and inactive legacy ACME\n";
 PHP
 trap - EXIT
 ALPINE

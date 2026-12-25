@@ -72,7 +72,7 @@ $isVlanInterface = $interface['isVlan'] ?? false;
                     </option>
                     <?php endif; ?>
                 </select>
-                <small class="text-muted">Only one interface can use DHCP or PPPoE addressing. Bridge membership is unavailable in this release.</small>
+                <small class="text-muted">Only one interface can use DHCP or PPPoE addressing. Use <a href="/network/bridge">Add Bridge</a> to join unconfigured ports.</small>
             </div>
 
             <div class="form-row">
@@ -206,7 +206,7 @@ $isVlanInterface = $interface['isVlan'] ?? false;
         </form>
     </div>
 
-    <?php if (!empty($config['type']) && $config['type'] !== 'disabled'): ?>
+    <?php if ($configured ?? false): ?>
     <div class="card">
         <h3>Remove Configuration</h3>
         <p>Remove the configuration for this interface, returning it to an unconfigured state.</p>

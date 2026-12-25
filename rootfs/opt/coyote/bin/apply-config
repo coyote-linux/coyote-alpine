@@ -24,8 +24,10 @@ function applyConfig(): bool
             echo "Invalid saved configuration: " . implode(', ', $errors) . "\n";
             return false;
         }
+        $network = new NetworkSubsystem();
+        $network->preflight($config);
     } catch (\Throwable $error) {
-        echo "Cannot read saved configuration: " . $error->getMessage() . "\n";
+        echo "Cannot load saved configuration: " . $error->getMessage() . "\n";
         return false;
     }
 
@@ -34,7 +36,7 @@ function applyConfig(): bool
     // Use the same validated renderers as live Apply. OpenRC starts the daemons
     // after coyote-config has finished providing the virtual net dependency.
     foreach ([new HostnameSubsystem(), new TimezoneSubsystem(), new DnsSubsystem(),
-              new NetworkSubsystem(), new SshSubsystem()] as $subsystem) {
+              $network, new SshSubsystem()] as $subsystem) {
         $result = match (true) {
             $subsystem instanceof SshSubsystem => $subsystem->apply($config, true),
             $subsystem instanceof DnsSubsystem => $subsystem->apply($config, false),

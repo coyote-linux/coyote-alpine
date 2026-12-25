@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added Ethernet bridges in WebAdmin and the console. Join trusted ports on one network with optional static IPv4 and IPv6 addresses, Spanning Tree and timed rollback.
+- Added TCP remote syslog with a 1,024-message retry queue and local log rotation. UDP remains the default. Both transports send plaintext.
+- Added opt-in Let's Encrypt certificates for WebAdmin with HTTP-01 staging, daily renewal checks and verified HTTPS replacement. The temporary responder requires TCP 80 and leaves firewall rules unchanged.
 - Added **Firewall → Router Service Access** and **DNS Forwarding** in WebAdmin, with matching console menus and interactive `coyote-cli firewall services` and `coyote-cli dns` commands.
 - Added `make test-network` and included three-VM tests in the release gate for DHCP, DNS, firewall policy, NAT, VPN traffic, HAProxy failover, certificate replacement and cold boot.
 - Added `make release-gate` to verify signed builds, run required tests and exercise ISO and USB installs, enrollment, configuration recovery, upgrades and rollback in QEMU.
@@ -23,7 +26,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Unified the console entry points. Static routes can be edited at the console. NAT, VPN and load balancing show status there and are edited in WebAdmin.
 - Separated temporary service actions from saved startup settings. Firmware trials now require successful startup of configured services.
 - Switched the DHCPv4 client to a stable MAC-based identity. An upstream server may assign a different lease on the first boot after upgrade.
-- Marked bridge membership unavailable and limited remote syslog to UDP. ACME issuance and renewal are disabled pending staging verification.
 
 #### Custom Kernel
 - Updated the custom kernel to Linux 7.4 and regenerated the x86_64 configuration. Firmware and update builds now check the full kernel release for module directories, including the trailing `.0` on initial releases.

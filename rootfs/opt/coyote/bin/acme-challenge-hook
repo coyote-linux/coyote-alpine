@@ -1,28 +1,20 @@
 #!/bin/sh
-# uacme HTTP-01 challenge hook for Coyote Linux
-
-/usr/bin/php -r 'require "/opt/coyote/lib/autoload.php"; exit(Coyote\Certificate\AcmeService::AVAILABLE ? 0 : 1);' || exit 1
-
-CHALLENGE_DIR="/tmp/acme-challenge"
-
-# uacme calls hook with: method type ident token auth
-METHOD="$1"
-TYPE="$2"
-TOKEN="$4"
-AUTH="$5"
-
-if [ "$TYPE" != "http-01" ]; then
-    exit 1
-fi
-
-case "$METHOD" in
+# Only uacme's HTTP-01 tokens belong in the temporary static document root.
+set -eu
+[ "$#" -eq 5 ] && [ "$2" = http-01 ] || exit 1
+dir=/run/coyote-acme/http/.well-known/acme-challenge
+token=$4
+case "$token" in ''|*[!a-zA-Z0-9_-]*) exit 1 ;; esac
+[ "${#token}" -ge 22 ] && [ "${#token}" -le 128 ] || exit 1
+case "$1" in
     begin)
-        mkdir -p "$CHALLENGE_DIR"
-        printf '%s' "$AUTH" > "$CHALLENGE_DIR/$TOKEN"
+        thumbprint=${5#"$token".}
+        case "$thumbprint" in *[!a-zA-Z0-9_-]*) exit 1 ;; esac
+        [ "${#thumbprint}" -eq 43 ] && [ "$5" = "$token.$thumbprint" ] || exit 1
+        umask 022
+        set -C
+        printf '%s' "$5" > "$dir/$token"
         ;;
-    done|failed)
-        rm -f "$CHALLENGE_DIR/$TOKEN"
-        ;;
+    done|failed) rm -f "$dir/$token" ;;
+    *) exit 1 ;;
 esac
-
-exit 0

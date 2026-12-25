@@ -126,7 +126,9 @@ class SubsystemManager
     public function preflight(array $working, array $running): void
     {
         foreach ($this->getChangedSubsystems($working, $running) as $subsystem) {
-            if (is_callable([$subsystem, 'preflight'])) {
+            if ($subsystem instanceof NetworkSubsystem) {
+                $subsystem->preflight($working, $running);
+            } elseif (is_callable([$subsystem, 'preflight'])) {
                 $subsystem->preflight($working);
             }
         }

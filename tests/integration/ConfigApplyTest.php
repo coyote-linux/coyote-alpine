@@ -228,7 +228,12 @@ class ConfigApplyTest extends TestCase
         $this->assertFalse($manager->recover());
 
         copy($backup, $pending);
+        mkdir($this->testConfigDir . '/ssl', 0700);
+        touch($this->testConfigDir . '/ssl/acme.json');
+        touch($this->testConfigDir . '/ssl/server.pem');
         $this->assertTrue($manager->factoryReset());
+        $this->assertFileDoesNotExist($this->testConfigDir . '/ssl/acme.json');
+        $this->assertFileExists($this->testConfigDir . '/ssl/server.pem');
         $this->assertFileDoesNotExist($pending);
         $this->assertSame($manager->getDefaults(), $manager->readPersistent()->toArray());
     }
